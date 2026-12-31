@@ -11,6 +11,7 @@ import {
 } from '../providers/registry';
 import { estimateTokens } from '../rag/chunker';
 import { searchUserDocuments } from '../rag/retriever';
+import { extractCitationsFromToolOutput } from '../tools/publicResearch';
 import { executeRegisteredTool, getToolDeclarations } from '../tools/registry';
 import type {
   AttachmentInput,
@@ -491,6 +492,17 @@ export async function runInferencePipeline(input: PipelineInput): Promise<Pipeli
         allToolExecs.push(execRec);
         emit('tool_result', { execution: execRec });
 
+        if (execRec.status === 'ok') {
+          const toolCitations = extractCitationsFromToolOutput(execRec.toolName, execRec.output);
+          for (const c of toolCitations) {
+            if (!seenCitationUrls.has(c.url)) {
+              seenCitationUrls.add(c.url);
+              allCitations.push(c);
+              emit('citation', { citation: c });
+            }
+          }
+        }
+
         toolResultPayload.push({
           callId: tc.id,
           name: tc.name,
@@ -590,7 +602,12 @@ export async function runInferencePipeline(input: PipelineInput): Promise<Pipeli
       finalError = err instanceof Error ? err.message : String(err);
       if (err instanceof ProviderError) {
         errorStatusCode = err.statusCode;
-        if (err.retryable) {
+        if (
+          err.retryable &&
+          err.errorCode !== 'PROVIDER_COOLDOWN' &&
+          err.errorCode !== 'NO_ELIGIBLE_MODEL' &&
+          err.errorCode !== 'MISSING_API_KEY'
+        ) {
           recordProviderFailure(err.provider, err);
         }
       }

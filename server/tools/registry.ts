@@ -4,6 +4,7 @@ import { calculatorTool } from './calculator';
 import { dataAnalysisTool } from './dataAnalysis';
 import { dateTimeTool } from './datetime';
 import { documentTool } from './documentTool';
+import { publicResearchTool } from './publicResearch';
 import { pythonTool } from './pythonRunner';
 import type { ToolContext, ToolDefinition } from './types';
 import { webFetchTool } from './webResearch';
@@ -14,6 +15,7 @@ const TOOLS: ToolDefinition[] = [
   pythonTool,
   dataAnalysisTool,
   documentTool,
+  publicResearchTool,
   webFetchTool,
 ];
 

@@ -53,15 +53,30 @@ export function recordProviderSuccess(provider: ProviderId, latencyMs: number) {
   s.lastLatencyMs = latencyMs;
 }
 
+const NON_CIRCUIT_ERROR_CODES = new Set([
+  'PROVIDER_COOLDOWN',
+  'NO_ELIGIBLE_MODEL',
+  'MISSING_API_KEY',
+  'USER_RATE_LIMITED',
+  'CANCELLED',
+  'OUTPUT_TOKEN_LIMIT',
+  'SEARCH_GROUNDING_QUOTA',
+  'UNKNOWN_MODEL',
+  'MODEL_UNAVAILABLE',
+]);
+
 export function recordProviderFailure(provider: ProviderId, err: unknown) {
+  if (err instanceof ProviderError && err.errorCode && NON_CIRCUIT_ERROR_CODES.has(err.errorCode)) {
+    return;
+  }
   const s = getState(provider);
   s.consecutiveFailures += 1;
   s.lastError = err instanceof Error ? err.message.slice(0, 200) : String(err).slice(0, 200);
   const isRateLimit = err instanceof ProviderError && err.statusCode === 429;
   const backoffSec = isRateLimit
-    ? Math.min(60, 10 * s.consecutiveFailures)
+    ? Math.min(20, 10 * s.consecutiveFailures)
     : s.consecutiveFailures >= 3
-      ? Math.min(60, 15 * (s.consecutiveFailures - 2))
+      ? Math.min(20, 5 * (s.consecutiveFailures - 1))
       : 0;
   if (backoffSec > 0) {
     s.cooldownUntilMs = Date.now() + backoffSec * 1000;
@@ -185,11 +200,35 @@ export function selectModel(req: RoutingRequest, modelsOverride?: ModelInfo[]): 
   const eligible = cooledFiltered.length > 0 ? cooledFiltered : eligibleBase;
 
   if (eligible.length === 0) {
+    const anyFreeConfigured = all.some((m) => !m.requiresPaidKey && ADAPTERS[m.provider].isConfigured());
+    if (!anyFreeConfigured) {
+      throw new ProviderError(
+        'No AI provider API key is configured on this server. Add GEMINI_API_KEY in your hosting environment variables (e.g., Railway Variables or Settings > Secrets) and restart/redeploy.',
+        'gemini',
+        503,
+        false,
+        'MISSING_API_KEY'
+      );
+    }
+    const anyCooldown = all.some((m) => !m.requiresPaidKey && isProviderInCooldown(m.provider));
+    if (anyCooldown) {
+      const cooledProviders = all
+        .filter((m) => !m.requiresPaidKey && isProviderInCooldown(m.provider))
+        .map((m) => getState(m.provider).cooldownUntilMs);
+      const waitSec = Math.max(1, Math.ceil((Math.min(...cooledProviders) - Date.now()) / 1000));
+      throw new ProviderError(
+        `The configured AI provider is temporarily in cooldown after recent upstream errors. Try again in ~${waitSec}s (or reset the cooldown in Models & Usage).`,
+        'gemini',
+        503,
+        false,
+        'PROVIDER_COOLDOWN'
+      );
+    }
     throw new ProviderError(
       'No free-tier configured model is currently available to satisfy this request.',
       'gemini',
       503,
-      true,
+      false,
       'NO_ELIGIBLE_MODEL'
     );
   }

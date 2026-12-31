@@ -4,14 +4,41 @@ import { hashPassword, verifyPassword } from '../server/auth';
 import { initDb, newId } from '../server/db';
 import { buildContextWindow, analyzeRoutingIntent } from '../server/inference/context';
 import { detectSensitiveMemoryContent } from '../server/memory/service';
-import { selectModel } from '../server/providers/registry';
+import { ProviderError } from '../server/providers/base';
+import {
+  isProviderInCooldown,
+  recordProviderFailure,
+  resetProviderCooldown,
+  selectModel,
+} from '../server/providers/registry';
 import { chunkText, cosineSimilarity, extractTextFromDocument, lexicalScore } from '../server/rag/chunker';
 import { runCalculator } from '../server/tools/calculator';
 import { analyzeCsv } from '../server/tools/dataAnalysis';
 import { runDateTime } from '../server/tools/datetime';
+import {
+  buildArxivQuery,
+  classifyResearchSource,
+  cleanTopicQuery,
+  extractCitationsFromToolOutput,
+  extractLocationFromWeatherQuery,
+  formatWeatherCode,
+  parseArxivAtomXml,
+  parseCurrencyQuery,
+  sanitizeExternalUrl,
+  stripHtmlAndEntities,
+} from '../server/tools/publicResearch';
 import { runPythonSandboxed } from '../server/tools/pythonRunner';
 import { isPrivateOrBlockedIp } from '../server/tools/webResearch';
 import type { ModelInfo } from '../server/types';
+import {
+  buildCombinedHtmlDoc,
+  buildSandboxSrcDoc,
+  detectPreviewMode,
+  detectStructuredPreviewMode,
+  getFileExtension,
+  isValidPreviewMessage,
+  parseJsonPreview,
+} from '../src/utils/codePreview';
 
 test('password hashing uses salted scrypt and constant-time verify', () => {
   const h1 = hashPassword('strong-test-pass-123');
@@ -197,3 +224,163 @@ test('in-memory SQLite enforces schema migrations and strict user conversation i
   assert.equal(bobRead, undefined);
   db.close();
 });
+
+test('code preview helpers enforce CSP sandboxing, detect languages, and combine web blocks', () => {
+  assert.equal(detectPreviewMode('html', '<div>hi</div>'), 'html');
+  assert.equal(detectPreviewMode('svg', '<svg></svg>'), 'svg');
+  assert.equal(detectPreviewMode('css', 'body { color: red; }'), 'css');
+  assert.equal(detectPreviewMode('js', 'console.log(1)'), 'javascript');
+  assert.equal(detectPreviewMode('text', '<!DOCTYPE html><html></html>'), 'html');
+  assert.equal(detectPreviewMode('text', '<svg viewBox="0 0 10 10"></svg>'), 'svg');
+  assert.equal(detectPreviewMode('python', 'print(1)'), null);
+  assert.equal(getFileExtension('python', null), 'py');
+
+  const jsDoc = buildSandboxSrcDoc({
+    mode: 'javascript',
+    code: 'console.log("</script>safe")',
+    token: 'tok_abc123',
+  });
+  assert.ok(jsDoc.includes('Content-Security-Policy'));
+  assert.ok(jsDoc.includes("connect-src 'none'"));
+  assert.ok(jsDoc.includes('<\\/script>safe'));
+  assert.ok(jsDoc.includes('tok_abc123'));
+
+  const htmlDoc = buildSandboxSrcDoc({
+    mode: 'html',
+    code: '<!doctype html><html><head><title>Demo</title></head><body><h1>Hi</h1></body></html>',
+    token: 'tok_html',
+  });
+  assert.ok(htmlDoc.includes('Content-Security-Policy'));
+  assert.ok(htmlDoc.includes('<h1>Hi</h1>'));
+
+  assert.equal(
+    isValidPreviewMessage({ source: 'omega-preview', token: 'wrong', type: 'console', level: 'log', text: 'x' }, 'tok_1'),
+    null
+  );
+  assert.deepEqual(
+    isValidPreviewMessage({ source: 'omega-preview', token: 'tok_1', type: 'console', level: 'warn', text: 'hi' }, 'tok_1'),
+    { type: 'console', level: 'warn', text: 'hi' }
+  );
+
+  const md = [
+    '```html',
+    '<!doctype html><html><head></head><body><div id="x"></div></body></html>',
+    '```',
+    '```css',
+    '#x { color: blue; }',
+    '```',
+    '```js',
+    'document.getElementById("x").textContent = "ok";',
+    '```',
+  ].join('\n');
+  const combined = buildCombinedHtmlDoc(md);
+  assert.ok(combined && combined.includes('<style>') && combined.includes('<script>'));
+  assert.equal(buildCombinedHtmlDoc('```python\nprint(1)\n```'), null);
+
+  assert.equal(detectStructuredPreviewMode('json'), 'json');
+  assert.equal(detectStructuredPreviewMode('markdown'), 'markdown');
+  assert.equal(detectStructuredPreviewMode('md'), 'markdown');
+  assert.equal(detectStructuredPreviewMode('python'), null);
+  const okJson = parseJsonPreview('{"a":1,"b":2}');
+  assert.equal(okJson.ok, true);
+  if (okJson.ok) assert.equal(okJson.summary, 'Object · 2 keys');
+  const badJson = parseJsonPreview('{bad');
+  assert.equal(badJson.ok, false);
+});
+
+test('circuit breaker ignores local cooldown/router errors so retries never deadlock', () => {
+  resetProviderCooldown('gemini');
+  const upstream = new ProviderError('Upstream 503', 'gemini', 503, true, 'UPSTREAM_ERROR');
+  recordProviderFailure('gemini', upstream);
+  recordProviderFailure('gemini', upstream);
+  recordProviderFailure('gemini', upstream);
+  assert.equal(isProviderInCooldown('gemini'), true);
+
+  // Router/cooldown errors must NOT keep resetting or extending cooldown
+  const cooldownErr = new ProviderError('Cooldown active', 'gemini', 503, false, 'PROVIDER_COOLDOWN');
+  const noModelErr = new ProviderError('No model', 'gemini', 503, false, 'NO_ELIGIBLE_MODEL');
+  const oldNoModelRetryable = new ProviderError('No model', 'gemini', 503, true, 'NO_ELIGIBLE_MODEL');
+  recordProviderFailure('gemini', cooldownErr);
+  recordProviderFailure('gemini', noModelErr);
+  recordProviderFailure('gemini', oldNoModelRetryable);
+  resetProviderCooldown('gemini');
+  assert.equal(isProviderInCooldown('gemini'), false);
+
+  // Even calling recordProviderFailure directly with non-circuit errors leaves provider healthy
+  recordProviderFailure('gemini', noModelErr);
+  recordProviderFailure('gemini', cooldownErr);
+  recordProviderFailure('gemini', oldNoModelRetryable);
+  assert.equal(isProviderInCooldown('gemini'), false);
+});
+
+test('public research helpers classify queries, sanitize URLs, parse FX/arXiv/weather, and extract citations', () => {
+  assert.deepEqual(classifyResearchSource('Weather in Tokyo tomorrow'), ['weather']);
+  assert.deepEqual(classifyResearchSource('100 USD to EUR'), ['finance']);
+  assert.deepEqual(classifyResearchSource('Recent M5+ earthquakes near Japan'), ['earthquakes']);
+  assert.deepEqual(classifyResearchSource('Latest arxiv papers on transformers'), ['papers']);
+  assert.deepEqual(classifyResearchSource('PubMed clinical trial for mRNA vaccine'), ['biomed', 'papers']);
+  assert.deepEqual(classifyResearchSource('Best npm package for TypeScript validation'), ['code', 'web']);
+  assert.deepEqual(classifyResearchSource('Define ephemeral'), ['dictionary', 'web']);
+  assert.deepEqual(classifyResearchSource('Who invented the printing press'), ['web']);
+
+  assert.deepEqual(parseCurrencyQuery('convert 250 USD to JPY'), { amount: 250, from: 'USD', to: 'JPY' });
+  assert.deepEqual(parseCurrencyQuery('EUR/GBP'), { amount: 1, from: 'EUR', to: 'GBP' });
+  assert.equal(parseCurrencyQuery('cat to dog'), null);
+
+  assert.equal(extractLocationFromWeatherQuery('What is the weather in San Francisco right now?'), 'San Francisco');
+  assert.equal(formatWeatherCode(0), 'Clear sky');
+  assert.equal(formatWeatherCode(63), 'Moderate rain');
+
+  assert.equal(sanitizeExternalUrl('https://en.wikipedia.org/wiki/Moon'), 'https://en.wikipedia.org/wiki/Moon');
+  assert.equal(sanitizeExternalUrl('javascript:alert(1)'), null);
+  assert.equal(sanitizeExternalUrl('data:text/html,<script>alert(1)</script>'), null);
+  assert.equal(sanitizeExternalUrl('https://user:pass@example.com/secret'), null);
+
+  assert.equal(stripHtmlAndEntities('<b>Hello</b> &amp; &#39;world&#39;<script>x()</script>'), "Hello & 'world'");
+
+  assert.equal(cleanTopicQuery('latest research papers on solid-state batteries', 'papers'), 'solid-state batteries');
+  assert.equal(cleanTopicQuery('zod npm package', 'code'), 'zod');
+  assert.equal(buildArxivQuery('solid-state batteries paper'), 'all:solid-state+AND+all:batteries');
+
+  const xml = `
+    <feed>
+      <entry>
+        <id>http://arxiv.org/abs/2501.00000v1</id>
+        <published>2025-01-01T00:00:00Z</published>
+        <title>This paper has been withdrawn</title>
+        <summary>Withdrawn by author.</summary>
+      </entry>
+      <entry>
+        <id>http://arxiv.org/abs/2501.00001v1</id>
+        <published>2025-01-01T00:00:00Z</published>
+        <title>Test   Paper</title>
+        <summary>Abstract &amp; details.</summary>
+        <author><name>Ada Lovelace</name></author>
+      </entry>
+    </feed>`;
+  const parsedArxiv = parseArxivAtomXml(xml, 3);
+  assert.equal(parsedArxiv.length, 1);
+  assert.equal(parsedArxiv[0].title, 'Test Paper');
+  assert.equal(parsedArxiv[0].publishedAt, '2025-01-01');
+  assert.equal(parsedArxiv[0].metadata?.authors, 'Ada Lovelace');
+
+  const citations = extractCitationsFromToolOutput('public_research', {
+    results: [
+      { title: 'Good', url: 'https://example.com/a', snippet: 'ok' },
+      { title: 'Dup', url: 'https://example.com/a', snippet: 'dup' },
+      { title: 'Bad', url: 'javascript:alert(1)', snippet: 'nope' },
+    ],
+  });
+  assert.equal(citations.length, 1);
+  assert.equal(citations[0].sourceType, 'web');
+  assert.equal(citations[0].url, 'https://example.com/a');
+
+  const fetchCitations = extractCitationsFromToolOutput('fetch_url', {
+    url: 'https://example.org/docs',
+    status: 200,
+    excerpt: 'Hello docs',
+  });
+  assert.equal(fetchCitations.length, 1);
+  assert.equal(fetchCitations[0].title, 'example.org');
+});
+

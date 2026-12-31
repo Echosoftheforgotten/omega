@@ -34,7 +34,15 @@ const DEFAULT_SETTINGS: GenerationSettings = {
   enableRag: true,
   enableMemory: true,
   enableSearchGrounding: false,
-  enabledTools: ['calculator', 'datetime', 'python_compute', 'data_analysis', 'document_search', 'fetch_url'],
+  enabledTools: [
+    'calculator',
+    'datetime',
+    'python_compute',
+    'data_analysis',
+    'document_search',
+    'public_research',
+    'fetch_url',
+  ],
 };
 
 const LAST_CONV_STORAGE_KEY = 'omega_last_conv_id';

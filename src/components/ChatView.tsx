@@ -72,8 +72,12 @@ interface ChatViewProps {
 
 const STARTER_PROMPTS = [
   {
-    label: 'Multi-step reasoning',
-    prompt: 'Give me three distinct sorting algorithms, compare their time/space complexity in a table, and explain stability.',
+    label: 'Live research lookup',
+    prompt: 'Look up recent research papers on solid-state batteries using public_research and summarize key findings with source links.',
+  },
+  {
+    label: 'Interactive code preview',
+    prompt: 'Build a clean single-file HTML/CSS/JS Pomodoro timer card that I can preview live right here.',
   },
   {
     label: 'Verified math calculation',
@@ -82,10 +86,6 @@ const STARTER_PROMPTS = [
   {
     label: 'Python compute verification',
     prompt: 'Use python_compute to find all prime numbers between 100 and 150 and verify their sum.',
-  },
-  {
-    label: 'Analyze sample CSV',
-    prompt: 'Use data_analysis on this CSV and summarize the key metrics:\nmodel,latency_ms,tokens\nA,420,180\nB,610,240\nC,390,195\nD,510,210',
   },
 ];
 
@@ -118,11 +118,51 @@ export function ChatView({
   const [showControls, setShowControls] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: streaming ? 'auto' : 'smooth' });
   }, [messages.length, streaming?.content, streaming?.tools.length]);
+
+  useEffect(() => {
+    const el = composerRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(220, Math.max(56, el.scrollHeight))}px`;
+  }, [draft]);
+
+  const tokenStats = (() => {
+    if (messages.length === 0) return null;
+    let totalIn = 0;
+    let totalOut = 0;
+    let totalAll = 0;
+    let anyEst = false;
+    let lastContext = 0;
+    for (const m of messages) {
+      if (m.role === 'assistant' && m.usage) {
+        if (m.usage.inputTokens) {
+          totalIn += m.usage.inputTokens;
+          lastContext = m.usage.inputTokens;
+        }
+        if (m.usage.outputTokens) totalOut += m.usage.outputTokens;
+        if (m.usage.totalTokens) totalAll += m.usage.totalTokens;
+        if (m.usage.estimated) anyEst = true;
+      }
+    }
+    if (totalAll === 0) {
+      const approxChars = messages.reduce((acc, m) => acc + m.content.length, 0);
+      if (approxChars === 0) return null;
+      return {
+        label: `~${formatNumber(Math.ceil(approxChars / 4))} tok`,
+        tooltip: `${messages.length} messages · Estimated from message text (~4 chars/token)`,
+      };
+    }
+    return {
+      label: `${anyEst ? '~' : ''}${formatNumber(totalAll)} tok`,
+      tooltip: `${messages.length} messages · Last prompt context: ${formatNumber(lastContext)} tok · Cumulative input: ${formatNumber(totalIn)} · output: ${formatNumber(totalOut)}${anyEst ? ' (includes estimates)' : ''}`,
+    };
+  })();
 
   const selectedModel = models.find((m) => m.id === settings.modelId);
   const availableModels = models.filter((m) => m.available);
@@ -203,6 +243,14 @@ export function ChatView({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {tokenStats && (
+            <span
+              title={tokenStats.tooltip}
+              className="hidden md:inline-flex items-center px-2 py-1 rounded-md bg-slate-100/90 dark:bg-slate-800/70 text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap"
+            >
+              {tokenStats.label}
+            </span>
+          )}
           <label htmlFor="model-selector" className="sr-only">
             Select language model
           </label>
@@ -273,7 +321,7 @@ export function ChatView({
                   What are we solving today?
                 </h2>
                 <p className="text-sm text-slate-600 dark:text-slate-400 max-w-lg">
-                  Ask complex questions, follow up across turns, run verified calculations and Python scripts, or search your uploaded documents.
+                  Look up live facts, papers, weather, currency rates, and packages, preview HTML/CSS/JS code live, run verified math and Python, or search your uploaded documents.
                 </p>
               </div>
 
@@ -694,13 +742,14 @@ export function ChatView({
               Message Project Ω
             </label>
             <textarea
+              ref={composerRef}
               id="chat-composer"
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={handleKeyDown}
               rows={2}
               placeholder="Ask anything, paste code or data, or follow up on the previous answer…"
-              className="w-full px-4 pt-3 pb-2 text-[15px] bg-transparent resize-none focus:outline-none text-slate-900 dark:text-slate-100 placeholder:text-slate-400"
+              className="w-full px-4 pt-3 pb-2 text-[15px] bg-transparent resize-none overflow-y-auto focus:outline-none text-slate-900 dark:text-slate-100 placeholder:text-slate-400"
             />
             <div className="px-3 pb-2.5 flex items-center justify-between gap-2">
               <div className="flex items-center gap-1">
