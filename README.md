@@ -86,3 +86,16 @@ Copy `.env.example` to `.env` for local runs (never commit secrets):
 - Local offline PDF text extraction is not installed; PDFs can still be attached directly for multimodal Gemini requests.
 - `python_compute` runs in a resource-limited subprocess (`python3 -I`) with disabled `open()`/`input()` and blocked OS/network imports; for hostile multi-tenant production workloads, deploy inside a dedicated microVM or container sandbox (e.g., gVisor/Firecracker).
 - `node:sqlite` emits an experimental feature notice in Node 22.x while providing native ACID SQLite persistence.
+
+
+## Production Deployment (Railway)
+
+The repository includes a Dockerfile and Railway configuration for the full-stack application. This app must run as a Node.js server; GitHub Pages cannot host its API, SQLite database, or server-side model inference.
+
+1. Create a Railway project and deploy this repository from GitHub. Railway will use the included `Dockerfile`.
+2. Add a Railway Volume mounted at `/data`. **Do this before accepting user sign-ups or uploads.** The SQLite database is stored at `/data/project-omega.db`; without persistent storage, user accounts, conversations, memories, and documents can be lost when the container is replaced.
+3. Add `GEMINI_API_KEY` as a server-side Railway variable. Never put provider keys in frontend code, commit them, or paste them into public issues. Without this variable, the site can load but Gemini inference and embeddings will be unavailable.
+4. Generate a public Railway domain. The service listens on Railway's injected `PORT` and exposes `/api/health` as its deployment health check.
+5. Set `APP_URL` to the generated HTTPS domain if the deployment needs an explicit canonical app URL.
+
+The container uses Node.js 22 and Python 3, runs the app as the unprivileged `node` user, and keeps the SQLite data directory separate from the application image. Hosting and persistent-volume usage may incur charges under the selected Railway plan; check the account's current billing details before enabling the public service.
