@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { hashPassword, verifyPassword } from '../server/auth';
+import { hashPassword, parseCookies, verifyPassword } from '../server/auth';
 import { initDb, newId } from '../server/db';
+import { checkAuthRateLimit } from '../server/routes/authRoutes';
 import { buildContextWindow, analyzeRoutingIntent } from '../server/inference/context';
 import { detectSensitiveMemoryContent } from '../server/memory/service';
 import { ProviderError } from '../server/providers/base';
@@ -24,11 +25,12 @@ import {
   formatWeatherCode,
   parseArxivAtomXml,
   parseCurrencyQuery,
+  relaxWikipediaQuery,
   sanitizeExternalUrl,
   stripHtmlAndEntities,
 } from '../server/tools/publicResearch';
 import { runPythonSandboxed } from '../server/tools/pythonRunner';
-import { isPrivateOrBlockedIp } from '../server/tools/webResearch';
+import { htmlToPlainText, isPrivateOrBlockedIp } from '../server/tools/webResearch';
 import type { ModelInfo } from '../server/types';
 import {
   buildCombinedHtmlDoc,
@@ -39,6 +41,7 @@ import {
   isValidPreviewMessage,
   parseJsonPreview,
 } from '../src/utils/codePreview';
+import { filterSlashCommands, sanitizeStoredSettings } from '../src/utils/quickCommands';
 
 test('password hashing uses salted scrypt and constant-time verify', () => {
   const h1 = hashPassword('strong-test-pass-123');
@@ -382,5 +385,79 @@ test('public research helpers classify queries, sanitize URLs, parse FX/arXiv/we
   });
   assert.equal(fetchCitations.length, 1);
   assert.equal(fetchCitations[0].title, 'example.org');
+
+  assert.equal(relaxWikipediaQuery('2026 major events news summary world'), '2026 events');
+  assert.equal(
+    htmlToPlainText(
+      `<html><body><nav>Jump to content sidebar menu</nav><main>${'A'.repeat(320)} article body</main><footer>Copyright</footer></body></html>`
+    ).includes('Jump to content'),
+    false
+  );
+
+  const storageDoc = buildSandboxSrcDoc({
+    mode: 'html',
+    code: '<!doctype html><html><head></head><body><script>localStorage.setItem("hi","1");</script></body></html>',
+    token: 'tok_stor',
+  });
+  assert.ok(storageDoc.includes('makeMemoryStorage'));
+  assert.ok(storageDoc.includes("'localStorage','sessionStorage'"));
 });
+
+test('news routing, malformed cookie safety, rate limiting, slash commands, and settings sanitization', () => {
+  assert.deepEqual(classifyResearchSource('Latest Hacker News stories on Rust'), ['news']);
+  assert.deepEqual(classifyResearchSource('World news headlines 2026'), ['news']);
+  assert.deepEqual(classifyResearchSource('major events in 2026'), ['news']);
+
+  const cookies = parseCookies('good=hello%20world; broken=%E0%A4%A; empty=; foo=bar=baz');
+  assert.equal(cookies.good, 'hello world');
+  assert.equal(cookies.broken, '%E0%A4%A');
+  assert.equal(cookies.foo, 'bar=baz');
+
+  const bucket = `test_bucket_${Date.now()}_${Math.random()}`;
+  assert.equal(checkAuthRateLimit(bucket, 2, 60_000), true);
+  assert.equal(checkAuthRateLimit(bucket, 2, 60_000), true);
+  assert.equal(checkAuthRateLimit(bucket, 2, 60_000), false);
+
+  assert.ok(filterSlashCommands('/').length >= 8);
+  assert.deepEqual(
+    filterSlashCommands('/ne').map((c) => c.command),
+    ['/news']
+  );
+  assert.deepEqual(filterSlashCommands('/news AI'), []);
+  assert.deepEqual(filterSlashCommands('hello /news'), []);
+
+  const defaults = {
+    modelId: 'auto',
+    thinkingLevel: 'high' as const,
+    temperature: 0.7,
+    topP: 0.95,
+    maxOutputTokens: 16384,
+    seed: '',
+    systemPrompt: '',
+    enableRag: true,
+    enableMemory: true,
+    enableSearchGrounding: false,
+    enabledTools: ['calculator', 'public_research', 'fetch_url'],
+  };
+  const sanitized = sanitizeStoredSettings(
+    {
+      modelId: 'gemini-3.5-flash-lite',
+      thinkingLevel: 'extreme',
+      temperature: 99,
+      topP: -2,
+      maxOutputTokens: 999999,
+      systemPrompt: 'x'.repeat(2500),
+      enabledTools: ['calculator', 'unknown_tool', 'calculator'],
+    },
+    defaults
+  );
+  assert.equal(sanitized.modelId, 'gemini-3.5-flash-lite');
+  assert.equal(sanitized.thinkingLevel, 'high');
+  assert.equal(sanitized.temperature, 2);
+  assert.equal(sanitized.topP, 0);
+  assert.equal(sanitized.maxOutputTokens, 32768);
+  assert.equal(sanitized.systemPrompt.length, 2000);
+  assert.deepEqual(sanitized.enabledTools, ['calculator']);
+});
+
 

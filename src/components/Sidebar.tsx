@@ -37,6 +37,7 @@ interface SidebarProps {
   onToggleTheme: () => void;
   onOpenSettings: () => void;
   onSignOut: () => void;
+  searchInputRef?: React.RefObject<HTMLInputElement | null>;
 }
 
 const NAV_ITEMS: Array<{ id: WorkspaceView; label: string; icon: typeof MessageSquare }> = [
@@ -65,9 +66,11 @@ export function Sidebar({
   onToggleTheme,
   onOpenSettings,
   onSignOut,
+  searchInputRef,
 }: SidebarProps) {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState('');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const commitRename = (id: string) => {
     const trimmed = editTitle.trim();
@@ -75,7 +78,7 @@ export function Sidebar({
     setEditingId(null);
   };
 
-  const sidebarBody = (
+  const renderSidebarBody = (attachSearchRef: boolean) => (
     <aside
       aria-label="Workspace navigation"
       className="h-full w-[272px] flex flex-col bg-[#F1F3F7] dark:bg-[#0E1219] border-r border-slate-200 dark:border-slate-800/90"
@@ -137,10 +140,11 @@ export function Sidebar({
         <div className="relative">
           <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
+            ref={attachSearchRef ? searchInputRef : undefined}
             type="search"
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
-            placeholder="Search conversations"
+            placeholder="Search chats (Ctrl+K)"
             aria-label="Search conversations"
             className="w-full pl-8 pr-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700 dark:focus:border-blue-400"
           />
@@ -209,27 +213,52 @@ export function Sidebar({
                         {formatRelativeTime(conv.updatedAt)} · {conv.messageCount} msgs
                       </div>
                     </button>
-                    <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setEditingId(conv.id);
-                          setEditTitle(conv.title);
-                        }}
-                        aria-label={`Rename conversation ${conv.title}`}
-                        className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
-                      >
-                        <Pencil className="w-3 h-3" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onDeleteConversation(conv.id)}
-                        aria-label={`Delete conversation ${conv.title}`}
-                        className="p-1 rounded text-slate-400 hover:text-red-600 dark:hover:text-red-400"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                      </button>
-                    </div>
+                    {confirmDeleteId === conv.id ? (
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setConfirmDeleteId(null);
+                            onDeleteConversation(conv.id);
+                          }}
+                          aria-label={`Confirm delete ${conv.title}`}
+                          className="px-1.5 py-0.5 rounded bg-red-600 hover:bg-red-700 text-white text-[10px] font-semibold"
+                        >
+                          Delete
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(null)}
+                          aria-label="Cancel delete"
+                          className="p-0.5 rounded text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingId(conv.id);
+                            setEditTitle(conv.title);
+                            setConfirmDeleteId(null);
+                          }}
+                          aria-label={`Rename conversation ${conv.title}`}
+                          className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                        >
+                          <Pencil className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(conv.id)}
+                          aria-label={`Delete conversation ${conv.title}`}
+                          className="p-1 rounded text-slate-400 hover:text-red-600 dark:hover:text-red-400"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    )}
                   </>
                 )}
               </div>
@@ -283,11 +312,11 @@ export function Sidebar({
 
   return (
     <>
-      <div className="hidden lg:block h-full shrink-0">{sidebarBody}</div>
+      <div className="hidden lg:block h-full shrink-0">{renderSidebarBody(!open)}</div>
       {open && (
         <div className="lg:hidden fixed inset-0 z-40 flex">
           <div className="fixed inset-0 bg-slate-950/40" onClick={onCloseMobile} aria-hidden="true" />
-          <div className="relative z-50 h-full">{sidebarBody}</div>
+          <div className="relative z-50 h-full">{renderSidebarBody(true)}</div>
         </div>
       )}
     </>

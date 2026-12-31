@@ -14,6 +14,33 @@ import { getDb, newId, recordAuditLog } from '../db';
 
 export const authRouter = Router();
 
+const authAttempts = new Map<string, number[]>();
+
+export function checkAuthRateLimit(bucketKey: string, limit: number, windowMs = 60_000): boolean {
+  const now = Date.now();
+  if (authAttempts.size > 2000) {
+    for (const [k, v] of authAttempts) {
+      if (!v.some((t) => now - t < windowMs)) authAttempts.delete(k);
+    }
+  }
+  const stamps = (authAttempts.get(bucketKey) || []).filter((t) => now - t < windowMs);
+  if (stamps.length >= limit) {
+    authAttempts.set(bucketKey, stamps);
+    return false;
+  }
+  stamps.push(now);
+  authAttempts.set(bucketKey, stamps);
+  return true;
+}
+
+function getClientIp(req: import('express').Request): string {
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.trim()) {
+    return fwd.split(',')[0].trim().slice(0, 64);
+  }
+  return (req.ip || req.socket.remoteAddress || 'unknown').slice(0, 64);
+}
+
 const registerSchema = z.object({
   email: z.string().email().max(180),
   password: z.string().min(8).max(128),
@@ -31,6 +58,10 @@ const prefsSchema = z.object({
 });
 
 authRouter.post('/register', (req, res) => {
+  if (!checkAuthRateLimit(`register:${getClientIp(req)}`, 10, 60_000)) {
+    res.status(429).json({ error: 'Too many registration attempts. Please wait a minute and try again.' });
+    return;
+  }
   const parsed = registerSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid registration data.' });
@@ -72,6 +103,10 @@ authRouter.post('/register', (req, res) => {
 });
 
 authRouter.post('/login', (req, res) => {
+  if (!checkAuthRateLimit(`login:${getClientIp(req)}`, 20, 60_000)) {
+    res.status(429).json({ error: 'Too many sign-in attempts. Please wait a minute and try again.' });
+    return;
+  }
   const parsed = loginSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: 'Please enter a valid email and password.' });
@@ -111,6 +146,10 @@ authRouter.post('/login', (req, res) => {
 });
 
 authRouter.post('/guest', (req, res) => {
+  if (!checkAuthRateLimit(`guest:${getClientIp(req)}`, 15, 60_000)) {
+    res.status(429).json({ error: 'Too many guest workspaces created recently. Please wait a minute.' });
+    return;
+  }
   const userId = newId('usr');
   const shortCode = userId.slice(-6);
   const email = `local-${userId}@workspace.local`;

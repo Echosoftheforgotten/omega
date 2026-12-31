@@ -147,6 +147,27 @@ export const api = {
       `/api/conversations/${encodeURIComponent(convId)}/messages/${encodeURIComponent(msgId)}`,
       { method: 'DELETE' }
     ),
+  exportConversation: async (convId: string, format: 'markdown' | 'json') => {
+    const res = await fetch(
+      `/api/conversations/${encodeURIComponent(convId)}/export?format=${format}`,
+      { credentials: 'include', headers: buildHeaders() }
+    );
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      let parsed: unknown = null;
+      try {
+        parsed = text ? JSON.parse(text) : null;
+      } catch {
+        parsed = null;
+      }
+      throw new Error(formatHttpError(res.status, text, parsed));
+    }
+    return {
+      content: await res.text(),
+      mimeType: format === 'markdown' ? 'text/markdown;charset=utf-8' : 'application/json;charset=utf-8',
+      filename: `conversation-${convId.replace(/[^a-zA-Z0-9_-]/g, '_')}.${format === 'markdown' ? 'md' : 'json'}`,
+    };
+  },
 
   // Memory
   listMemories: (category?: MemoryCategory) =>
@@ -301,11 +322,12 @@ export async function streamChatRequest(
   const processFrame = (frame: string) => {
     const lines = frame.split('\n');
     let eventName = 'message';
-    let dataLine = '';
+    const dataLines: string[] = [];
     for (const line of lines) {
       if (line.startsWith('event:')) eventName = line.slice(6).trim();
-      else if (line.startsWith('data:')) dataLine += line.slice(5).trim();
+      else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
     }
+    const dataLine = dataLines.join('\n');
     if (!dataLine) return;
     try {
       const data = JSON.parse(dataLine);

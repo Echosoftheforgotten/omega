@@ -359,7 +359,7 @@ export async function runInferencePipeline(input: PipelineInput): Promise<Pipeli
         },
       };
 
-      let result: import('../types').AdapterGenerateResult;
+      let result: import('../types').AdapterGenerateResult | undefined;
       try {
         result = input.stream
           ? await activeDecision.adapter.generateStream(callReq)
@@ -369,47 +369,68 @@ export async function runInferencePipeline(input: PipelineInput): Promise<Pipeli
           clearTimeout(primaryFirstTokenTimer);
           primaryFirstTokenTimer = null;
         }
-        const isTransientUpstream =
+        const errStatus = roundErr instanceof ProviderError ? roundErr.statusCode : 0;
+        const errCode = roundErr instanceof ProviderError ? roundErr.errorCode : '';
+        const isTransientSpike =
           primaryTimedOut ||
           (roundErr instanceof ProviderError &&
             roundErr.retryable &&
-            (roundErr.statusCode === 502 || roundErr.statusCode === 503 || roundErr.statusCode === 504 || roundErr.errorCode === 'UPSTREAM_ERROR'));
-        if (
-          round === 0 &&
-          !fallbackUsed &&
-          routingMode === 'auto' &&
-          !emittedAnyDelta &&
-          !controller.signal.aborted &&
-          isTransientUpstream
-        ) {
-          recordModelTransientFailure(activeDecision.model.id, 120_000);
-          try {
-            const failedModelName = activeDecision.model.displayName;
-            const statusLabel = primaryTimedOut
-              ? 'timed out waiting for first token'
-              : `returned a temporary error (${roundErr instanceof ProviderError ? roundErr.statusCode : 503})`;
-            const fallbackDecision = selectModel({
-              explicitModelId: 'auto',
-              requiresVision: intent.requiresVision,
-              requiresTools: toolDecls.length > 0 && (input.enabledTools?.length ?? 1) > 0,
-              prefersReasoning: intent.prefersReasoning,
-              prefersCoding: intent.prefersCoding,
-              estimatedContextTokens: estimateTokens(input.prompt) + historyTurns.reduce((a, b) => a + estimateTokens(b.content), 0),
-              allowFallback: true,
-              excludeModelIds: [activeDecision.model.id],
-            });
-            fallbackUsed = true;
-            activeDecision = fallbackDecision;
-            selectedModelId = fallbackDecision.model.id;
-            selectedProvider = fallbackDecision.model.provider;
-            routingMode = 'fallback';
-            routingReason = `${failedModelName} ${statusLabel}. Automatically switched to ${fallbackDecision.model.displayName}.`;
-            emitMeta();
-            const fallbackReq = { ...callReq, model: fallbackDecision.model, signal: controller.signal };
-            result = input.stream
-              ? await fallbackDecision.adapter.generateStream(fallbackReq)
-              : await fallbackDecision.adapter.generate(fallbackReq);
-          } catch {
+            (errStatus === 502 || errStatus === 503 || errStatus === 504 || errCode === 'UPSTREAM_ERROR'));
+        const isRateLimit = roundErr instanceof ProviderError && (errStatus === 429 || errCode === 'RATE_LIMITED');
+
+        if ((isTransientSpike || isRateLimit) && !emittedAnyDelta && !controller.signal.aborted) {
+          let recovered = false;
+
+          // 1. In auto mode, try switching to another healthy free-tier model (works on any round, including after tools!)
+          if (!fallbackUsed && routingMode === 'auto') {
+            recordModelTransientFailure(activeDecision.model.id, isRateLimit ? 60_000 : 120_000);
+            try {
+              const failedModelName = activeDecision.model.displayName;
+              const statusLabel = primaryTimedOut
+                ? 'timed out waiting for first token'
+                : isRateLimit
+                  ? 'hit its rate limit (429)'
+                  : `returned a temporary error (${errStatus || 503})`;
+              const fallbackDecision = selectModel({
+                explicitModelId: 'auto',
+                requiresVision: intent.requiresVision,
+                requiresTools: toolDecls.length > 0 && (input.enabledTools?.length ?? 1) > 0,
+                prefersReasoning: intent.prefersReasoning,
+                prefersCoding: intent.prefersCoding,
+                estimatedContextTokens: estimateTokens(input.prompt) + historyTurns.reduce((a, b) => a + estimateTokens(b.content), 0),
+                allowFallback: true,
+                excludeModelIds: [activeDecision.model.id],
+              });
+              fallbackUsed = true;
+              activeDecision = fallbackDecision;
+              selectedModelId = fallbackDecision.model.id;
+              selectedProvider = fallbackDecision.model.provider;
+              routingMode = 'fallback';
+              routingReason = `${failedModelName} ${statusLabel}. Automatically switched to ${fallbackDecision.model.displayName}.`;
+              emitMeta();
+              const fallbackReq = { ...callReq, model: fallbackDecision.model, signal: controller.signal };
+              result = input.stream
+                ? await fallbackDecision.adapter.generateStream(fallbackReq)
+                : await fallbackDecision.adapter.generate(fallbackReq);
+              recovered = true;
+            } catch {
+              // Fall through to single backoff retry if this was a transient 5xx spike
+            }
+          }
+
+          // 2. For brief 502/503/504 high-demand spikes, retry once after a short delay (especially valuable after tool runs!)
+          if (!recovered && isTransientSpike && !primaryTimedOut && !controller.signal.aborted) {
+            await new Promise((resolve) => setTimeout(resolve, 1200));
+            if (!controller.signal.aborted) {
+              const retryReq = { ...callReq, signal: controller.signal };
+              result = input.stream
+                ? await activeDecision.adapter.generateStream(retryReq)
+                : await activeDecision.adapter.generate(retryReq);
+              recovered = true;
+            }
+          }
+
+          if (!recovered || !result) {
             throw roundErr;
           }
         } else {
@@ -423,6 +444,7 @@ export async function runInferencePipeline(input: PipelineInput): Promise<Pipeli
         controller.signal.removeEventListener('abort', onParentAbort);
       }
 
+      if (!result) throw new ProviderError('Model returned no result.', activeDecision.model.provider, 502, false, 'EMPTY_RESULT');
       nativeStreaming = result.nativeStreaming;
       if (!input.stream && result.text) {
         fullContent += result.text;

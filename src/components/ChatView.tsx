@@ -28,6 +28,7 @@ import type {
   ToolMeta,
 } from '../types';
 import { formatBytes, formatLatency, formatNumber, isSafeHref } from '../utils/format';
+import { filterSlashCommands, type SlashCommand } from '../utils/quickCommands';
 import { MessageRenderer } from './MessageRenderer';
 import { ToolCallCard } from './ToolCallCard';
 
@@ -116,10 +117,15 @@ export function ChatView({
   const [editDraft, setEditDraft] = useState('');
   const [expandedThoughts, setExpandedThoughts] = useState<Record<string, boolean>>({});
   const [showControls, setShowControls] = useState(false);
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  const [slashActiveIdx, setSlashActiveIdx] = useState(0);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
+
+  const slashMatches = slashDismissed ? [] : filterSlashCommands(draft);
+  const boundedSlashIdx = slashMatches.length > 0 ? Math.min(slashActiveIdx, slashMatches.length - 1) : 0;
 
   useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: streaming ? 'auto' : 'smooth' });
@@ -167,15 +173,51 @@ export function ChatView({
   const selectedModel = models.find((m) => m.id === settings.modelId);
   const availableModels = models.filter((m) => m.available);
 
+  const applySlashCommand = (item: SlashCommand) => {
+    setDraft(item.template);
+    setSlashDismissed(true);
+    setSlashActiveIdx(0);
+    requestAnimationFrame(() => {
+      const el = composerRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(item.template.length, item.template.length);
+    });
+  };
+
   const handleSubmit = () => {
     const trimmed = draft.trim();
     if ((!trimmed && attachments.length === 0) || streaming) return;
     onSend(trimmed || 'Please analyze the attached file(s).', attachments);
     setDraft('');
     setAttachments([]);
+    setSlashDismissed(false);
+    setSlashActiveIdx(0);
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (slashMatches.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setSlashActiveIdx((prev) => (prev + 1) % slashMatches.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setSlashActiveIdx((prev) => (prev - 1 + slashMatches.length) % slashMatches.length);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setSlashDismissed(true);
+        return;
+      }
+      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+        e.preventDefault();
+        applySlashCommand(slashMatches[boundedSlashIdx]);
+        return;
+      }
+    }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       handleSubmit();
@@ -737,7 +779,46 @@ export function ChatView({
             </div>
           )}
 
-          <div className="bg-white dark:bg-[#111620] border border-slate-300/90 dark:border-slate-700 rounded-xl focus-within:ring-2 focus-within:ring-blue-700/20 focus-within:border-blue-700 dark:focus-within:border-blue-400 transition-shadow">
+          <div className="relative bg-white dark:bg-[#111620] border border-slate-300/90 dark:border-slate-700 rounded-xl focus-within:ring-2 focus-within:ring-blue-700/20 focus-within:border-blue-700 dark:focus-within:border-blue-400 transition-shadow">
+            {slashMatches.length > 0 && (
+              <div
+                role="listbox"
+                aria-label="Quick commands"
+                className="absolute left-0 right-0 bottom-full mb-2 max-h-[340px] overflow-y-auto rounded-xl bg-white dark:bg-[#111620] border border-slate-200 dark:border-slate-700 shadow-lg py-1.5 z-20"
+              >
+                {slashMatches.map((item, idx) => {
+                  const active = idx === boundedSlashIdx;
+                  return (
+                    <button
+                      key={item.command}
+                      type="button"
+                      role="option"
+                      aria-selected={active}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        applySlashCommand(item);
+                      }}
+                      onMouseEnter={() => setSlashActiveIdx(idx)}
+                      className={`w-full px-3.5 py-2 flex items-center justify-between gap-3 text-left text-xs transition-colors ${
+                        active
+                          ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-900 dark:text-blue-200'
+                          : 'text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span className="font-mono font-semibold text-blue-700 dark:text-blue-400 shrink-0">
+                          {item.command}
+                        </span>
+                        <span className="font-medium text-slate-900 dark:text-white shrink-0">{item.label}</span>
+                      </div>
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                        {item.description}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
             <label htmlFor="chat-composer" className="sr-only">
               Message Project Ω
             </label>
@@ -745,10 +826,14 @@ export function ChatView({
               ref={composerRef}
               id="chat-composer"
               value={draft}
-              onChange={(e) => setDraft(e.target.value)}
+              onChange={(e) => {
+                setDraft(e.target.value);
+                setSlashDismissed(false);
+                setSlashActiveIdx(0);
+              }}
               onKeyDown={handleKeyDown}
               rows={2}
-              placeholder="Ask anything, paste code or data, or follow up on the previous answer…"
+              placeholder="Ask anything, type / for quick commands, or paste code or data…"
               className="w-full px-4 pt-3 pb-2 text-[15px] bg-transparent resize-none overflow-y-auto focus:outline-none text-slate-900 dark:text-slate-100 placeholder:text-slate-400"
             />
             <div className="px-3 pb-2.5 flex items-center justify-between gap-2">

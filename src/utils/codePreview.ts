@@ -45,6 +45,27 @@ function buildConsoleBridgeScript(token: string): string {
     try { parent.postMessage({ source: 'omega-preview', token: TOKEN, type: 'clear' }, '*'); } catch(e) {}
     if(origClear && origClear.apply) origClear.apply(console, arguments);
   };
+  function makeMemoryStorage(){
+    var data = Object.create(null);
+    return {
+      getItem: function(k){ var key = String(k); return Object.prototype.hasOwnProperty.call(data, key) ? data[key] : null; },
+      setItem: function(k, v){ data[String(k)] = String(v); },
+      removeItem: function(k){ delete data[String(k)]; },
+      clear: function(){ data = Object.create(null); },
+      key: function(i){ var ks = Object.keys(data); return i >= 0 && i < ks.length ? ks[i] : null; },
+      get length(){ return Object.keys(data).length; }
+    };
+  }
+  ['localStorage','sessionStorage'].forEach(function(name){
+    try {
+      var s = window[name];
+      void s.length;
+    } catch(e) {
+      try {
+        Object.defineProperty(window, name, { value: makeMemoryStorage(), configurable: true });
+      } catch(e2) {}
+    }
+  });
   window.addEventListener('error', function(e){
     var msg = e && e.message ? e.message : 'Runtime error';
     if(e && e.lineno) msg += ' (line ' + e.lineno + ')';

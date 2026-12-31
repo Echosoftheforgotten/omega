@@ -22,6 +22,8 @@ import type {
   UserProfile,
   WorkspaceView,
 } from './types';
+import { downloadTextFile } from './utils/format';
+import { sanitizeStoredSettings } from './utils/quickCommands';
 
 const DEFAULT_SETTINGS: GenerationSettings = {
   modelId: 'auto',
@@ -47,6 +49,17 @@ const DEFAULT_SETTINGS: GenerationSettings = {
 
 const LAST_CONV_STORAGE_KEY = 'omega_last_conv_id';
 const THEME_STORAGE_KEY = 'omega_theme';
+const SETTINGS_STORAGE_KEY = 'omega_settings_v2';
+
+function loadInitialSettings(): GenerationSettings {
+  try {
+    const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
+    if (!raw) return DEFAULT_SETTINGS;
+    return sanitizeStoredSettings(JSON.parse(raw), DEFAULT_SETTINGS);
+  } catch {
+    return DEFAULT_SETTINGS;
+  }
+}
 
 export default function App() {
   const [authChecking, setAuthChecking] = useState(true);
@@ -67,7 +80,7 @@ export default function App() {
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [providers, setProviders] = useState<ProviderHealth[]>([]);
   const [tools, setTools] = useState<ToolMeta[]>([]);
-  const [settings, setSettings] = useState<GenerationSettings>(DEFAULT_SETTINGS);
+  const [settings, setSettings] = useState<GenerationSettings>(loadInitialSettings);
 
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
@@ -96,6 +109,7 @@ export default function App() {
 
   const streamAbortRef = useRef<AbortController | null>(null);
   const activeReqIdRef = useRef<string | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   // Sync dark mode class on <html>
   useEffect(() => {
@@ -108,6 +122,47 @@ export default function App() {
       // Ignore storage errors
     }
   }, [darkMode]);
+
+  // Persist generation settings safely
+  useEffect(() => {
+    try {
+      localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+    } catch {
+      // Ignore storage quota or private browsing errors
+    }
+  }, [settings]);
+
+  // Global keyboard shortcuts: Ctrl/Cmd+K focuses search, Alt+N starts a new chat
+  useEffect(() => {
+    if (!user) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        if (window.innerWidth < 1024) {
+          setMobileSidebarOpen(true);
+        }
+        requestAnimationFrame(() => {
+          searchInputRef.current?.focus();
+          searchInputRef.current?.select();
+        });
+      } else if (e.altKey && !e.metaKey && !e.ctrlKey && e.key.toLowerCase() === 'n') {
+        e.preventDefault();
+        setErrorBanner(null);
+        setView('chat');
+        setMobileSidebarOpen(false);
+        setActiveConversationId(null);
+        setActiveTitle('New conversation');
+        setMessages([]);
+        try {
+          localStorage.removeItem(LAST_CONV_STORAGE_KEY);
+        } catch {
+          // Ignore
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [user]);
 
   // Initial session check
   useEffect(() => {
@@ -487,15 +542,14 @@ export default function App() {
     }
   };
 
-  const handleExport = (format: 'markdown' | 'json') => {
+  const handleExport = async (format: 'markdown' | 'json') => {
     if (!activeConversationId) return;
-    const url = `/api/conversations/${encodeURIComponent(activeConversationId)}/export?format=${format}`;
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `conversation-${activeConversationId}.${format === 'markdown' ? 'md' : 'json'}`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
+    try {
+      const file = await api.exportConversation(activeConversationId, format);
+      downloadTextFile(file.filename, file.content, file.mimeType);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to export conversation.');
+    }
   };
 
   const handleSignOut = async () => {
@@ -550,6 +604,7 @@ export default function App() {
         onToggleTheme={() => setDarkMode((d) => !d)}
         onOpenSettings={() => setSettingsOpen(true)}
         onSignOut={handleSignOut}
+        searchInputRef={searchInputRef}
       />
 
       <div className="flex-1 min-w-0 h-full overflow-hidden">

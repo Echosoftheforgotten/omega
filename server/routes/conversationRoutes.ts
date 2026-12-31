@@ -25,14 +25,15 @@ conversationRouter.get('/', (req, res) => {
 
   let rows: Array<Record<string, unknown>>;
   if (q) {
-    const pattern = `%${q}%`;
+    const escaped = q.replace(/[\\%_]/g, (m) => `\\${m}`);
+    const pattern = `%${escaped}%`;
     rows = db
       .prepare(
         `SELECT c.*, (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS message_count
          FROM conversations c
          WHERE c.user_id = ? AND (
-           c.title LIKE ? OR EXISTS (
-             SELECT 1 FROM messages m2 WHERE m2.conversation_id = c.id AND m2.user_id = ? AND m2.content LIKE ?
+           c.title LIKE ? ESCAPE '\\' OR EXISTS (
+             SELECT 1 FROM messages m2 WHERE m2.conversation_id = c.id AND m2.user_id = ? AND m2.content LIKE ? ESCAPE '\\'
            )
          )
          ORDER BY c.updated_at DESC
@@ -131,7 +132,7 @@ conversationRouter.get('/:id', (req, res) => {
   }
 
   const msgs = db
-    .prepare('SELECT * FROM messages WHERE conversation_id = ? AND user_id = ? ORDER BY created_at ASC')
+    .prepare('SELECT * FROM messages WHERE conversation_id = ? AND user_id = ? ORDER BY created_at ASC, rowid ASC')
     .all(convId, req.user!.id);
 
   res.json({
@@ -139,6 +140,7 @@ conversationRouter.get('/:id', (req, res) => {
       id: String(conv.id),
       title: String(conv.title),
       modelId: conv.model_id ? String(conv.model_id) : null,
+      messageCount: msgs.length,
       createdAt: String(conv.created_at),
       updatedAt: String(conv.updated_at),
     },
@@ -188,7 +190,7 @@ conversationRouter.patch('/:id/messages/:msgId', (req, res) => {
   const truncateAfter = req.query.truncateAfter === 'true';
   const updated = withTransaction((db) => {
     const existing = db
-      .prepare('SELECT id, created_at FROM messages WHERE id = ? AND conversation_id = ? AND user_id = ?')
+      .prepare('SELECT id, rowid, created_at FROM messages WHERE id = ? AND conversation_id = ? AND user_id = ?')
       .get(msgId, convId, req.user!.id);
     if (!existing) return false;
 
@@ -199,8 +201,16 @@ conversationRouter.patch('/:id/messages/:msgId', (req, res) => {
     );
     if (truncateAfter) {
       db.prepare(
-        'DELETE FROM messages WHERE conversation_id = ? AND user_id = ? AND created_at > ?'
-      ).run(convId, req.user!.id, String(existing.created_at));
+        `DELETE FROM messages
+         WHERE conversation_id = ? AND user_id = ?
+           AND (created_at > ? OR (created_at = ? AND rowid > ?))`
+      ).run(
+        convId,
+        req.user!.id,
+        String(existing.created_at),
+        String(existing.created_at),
+        Number(existing.rowid)
+      );
     }
     db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ? AND user_id = ?').run(
       new Date().toISOString(),
@@ -241,8 +251,9 @@ conversationRouter.get('/:id/export', (req, res) => {
     res.status(404).json({ error: 'Conversation not found.' });
     return;
   }
+  const safeFileId = convId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'export';
   const msgs = db
-    .prepare('SELECT * FROM messages WHERE conversation_id = ? AND user_id = ? ORDER BY created_at ASC')
+    .prepare('SELECT * FROM messages WHERE conversation_id = ? AND user_id = ? ORDER BY created_at ASC, rowid ASC')
     .all(convId, req.user!.id)
     .map(formatMessageRow);
 
@@ -252,13 +263,13 @@ conversationRouter.get('/:id/export', (req, res) => {
       lines.push(`## ${m.role === 'user' ? 'User' : `Assistant (${m.modelId || 'model'})`}`, '', m.content, '');
     }
     res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename="conversation-${convId}.md"`);
+    res.setHeader('Content-Disposition', `attachment; filename="conversation-${safeFileId}.md"`);
     res.send(lines.join('\n'));
     return;
   }
 
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  res.setHeader('Content-Disposition', `attachment; filename="conversation-${convId}.json"`);
+  res.setHeader('Content-Disposition', `attachment; filename="conversation-${safeFileId}.json"`);
   res.json({
     conversation: {
       id: String(conv.id),

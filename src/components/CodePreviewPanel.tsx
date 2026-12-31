@@ -373,7 +373,7 @@ export function CodePreviewModal({
         </div>
 
         <footer className="shrink-0 px-4 py-1.5 bg-slate-900 border-t border-slate-800 text-[11px] text-slate-400 flex items-center justify-between gap-2">
-          <span>Runs in an isolated sandbox — external network calls, cookies, and storage are blocked.</span>
+          <span>Runs in an isolated sandbox — network calls, cookies, and your browser storage are blocked (localStorage is temporary in-memory).</span>
           <span className="hidden sm:inline">Esc to close</span>
         </footer>
       </div>
