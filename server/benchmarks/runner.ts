@@ -6,7 +6,7 @@ import { chunkText, cosineSimilarity, extractTextFromDocument } from '../rag/chu
 import { runCalculator } from '../tools/calculator';
 import { analyzeCsv } from '../tools/dataAnalysis';
 import { runDateTime } from '../tools/datetime';
-import { runPythonSandboxed } from '../tools/pythonRunner';
+import { runPythonSandboxed, resolvePythonExecutable } from '../tools/pythonRunner';
 import { isPrivateOrBlockedIp } from '../tools/webResearch';
 import { selectModel, listAllModels } from '../providers/registry';
 import { getCombo20Solution, solveComboExact, verifyCandidate } from './combinatorics20';
@@ -103,9 +103,13 @@ async function runAsyncCheck(
 }
 
 async function runPythonComboCrossCheck(): Promise<Record<string, unknown> | null> {
+  const pythonBin = resolvePythonExecutable();
+  if (!pythonBin) {
+    return { error: 'PYTHON_UNAVAILABLE: python3 executable not found in this runtime environment.' };
+  }
   const scriptPath = path.resolve(process.cwd(), 'scripts', 'verify_combo20.py');
   return new Promise((resolve) => {
-    execFile('python3', [scriptPath], { timeout: 15_000, maxBuffer: 64 * 1024 }, (err, stdout) => {
+    execFile(pythonBin, [scriptPath], { timeout: 15_000, maxBuffer: 64 * 1024 }, (err, stdout) => {
       if (err) {
         resolve({ error: err.message });
         return;

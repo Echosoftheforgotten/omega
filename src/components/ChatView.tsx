@@ -27,8 +27,10 @@ import type {
   ToolExecution,
   ToolMeta,
 } from '../types';
+import { detectUnexpectedScriptInMath } from '../../server/inference/integrity';
 import { formatBytes, formatLatency, formatNumber, isSafeHref } from '../utils/format';
 import { filterSlashCommands, type SlashCommand } from '../utils/quickCommands';
+import { summarizeTurnToolVerification } from '../utils/toolVerification';
 import { MessageRenderer } from './MessageRenderer';
 import { ToolCallCard } from './ToolCallCard';
 
@@ -384,7 +386,7 @@ export function ChatView({
               </div>
             </div>
           ) : (
-            messages.map((msg) => {
+            messages.map((msg, msgIdx) => {
               if (msg.role === 'user') {
                 const isEditing = editingMsgId === msg.id;
                 return (
@@ -461,6 +463,18 @@ export function ChatView({
 
               // Assistant message (default reasoning summary to expanded so full thinking is visible)
               const thoughtOpen = expandedThoughts[msg.id] !== false;
+              const prevUserPrompt = (() => {
+                for (let i = msgIdx - 1; i >= 0; i--) {
+                  if (messages[i].role === 'user') return messages[i].content;
+                }
+                return '';
+              })();
+              const scriptWarnings =
+                msg.content && prevUserPrompt ? detectUnexpectedScriptInMath(msg.content, prevUserPrompt) : [];
+              const toolSummary =
+                msg.toolExecutions && msg.toolExecutions.length > 0
+                  ? summarizeTurnToolVerification(msg.toolExecutions)
+                  : null;
               return (
                 <article key={msg.id} className="group space-y-2.5">
                   <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
@@ -514,7 +528,7 @@ export function ChatView({
                         <div className="px-3.5 py-3 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-300 space-y-2">
                           <MessageRenderer content={msg.thoughtSummary} />
                           <p className="text-[11px] text-slate-400 dark:text-slate-500 pt-1 border-t border-slate-200/70 dark:border-slate-800/70">
-                            Showing the full reasoning summary returned by the model provider (raw internal hidden tokens are not exposed by the API).
+                            Provider-returned prose reasoning summary (raw hidden thinking tokens are not exposed). Actual verified tool executions are listed separately below.
                           </p>
                         </div>
                       )}
@@ -523,6 +537,17 @@ export function ChatView({
 
                   {msg.toolExecutions && msg.toolExecutions.length > 0 && (
                     <div className="space-y-1.5">
+                      {toolSummary && (
+                        <div
+                          className={`text-[11px] font-medium px-1 ${
+                            toolSummary.failed > 0
+                              ? 'text-amber-700 dark:text-amber-400'
+                              : 'text-slate-500 dark:text-slate-400'
+                          }`}
+                        >
+                          {toolSummary.summaryLine}
+                        </div>
+                      )}
                       {msg.toolExecutions.map((exec) => (
                         <ToolCallCard key={exec.id} execution={exec} />
                       ))}
@@ -536,6 +561,12 @@ export function ChatView({
                       <p className="text-sm text-red-700 dark:text-red-400">{msg.errorMessage}</p>
                     ) : (
                       <p className="text-sm text-slate-400">No text output returned.</p>
+                    )}
+
+                    {scriptWarnings.length > 0 && (
+                      <div className="mt-3 pt-2.5 border-t border-amber-200 dark:border-amber-900/50 text-xs text-amber-800 dark:text-amber-300">
+                        Notation integrity check: unexpected {scriptWarnings[0].script} token detected inside a math expression ({scriptWarnings.map((w) => `“${w.token}”`).join(', ')}). Please double-check the formula above.
+                      </div>
                     )}
 
                     {msg.status === 'error' && msg.content && msg.errorMessage && (

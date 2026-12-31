@@ -13,7 +13,8 @@ import {
   selectModel,
 } from '../server/providers/registry';
 import { chunkText, cosineSimilarity, extractTextFromDocument, lexicalScore } from '../server/rag/chunker';
-import { runCalculator } from '../server/tools/calculator';
+import { detectUnexpectedScriptInMath } from '../server/inference/integrity';
+import { classifyCalculatorExpression, runCalculator } from '../server/tools/calculator';
 import { analyzeCsv } from '../server/tools/dataAnalysis';
 import { runDateTime } from '../server/tools/datetime';
 import {
@@ -29,7 +30,7 @@ import {
   sanitizeExternalUrl,
   stripHtmlAndEntities,
 } from '../server/tools/publicResearch';
-import { runPythonSandboxed } from '../server/tools/pythonRunner';
+import { getPythonRuntimeStatus, resolvePythonExecutable, runPythonSandboxed } from '../server/tools/pythonRunner';
 import { htmlToPlainText, isPrivateOrBlockedIp } from '../server/tools/webResearch';
 import type { ModelInfo } from '../server/types';
 import {
@@ -42,6 +43,7 @@ import {
   parseJsonPreview,
 } from '../src/utils/codePreview';
 import { filterSlashCommands, sanitizeStoredSettings } from '../src/utils/quickCommands';
+import { describeToolExecution, summarizeTurnToolVerification } from '../src/utils/toolVerification';
 
 test('password hashing uses salted scrypt and constant-time verify', () => {
   const h1 = hashPassword('strong-test-pass-123');
@@ -459,5 +461,93 @@ test('news routing, malformed cookie safety, rate limiting, slash commands, and 
   assert.equal(sanitized.systemPrompt.length, 2000);
   assert.deepEqual(sanitized.enabledTools, ['calculator']);
 });
+
+test('audit fixes: Python runtime resolution, exact batch decimal math, script integrity detector, and tool traceability', () => {
+  const pyBin = resolvePythonExecutable();
+  assert.ok(pyBin && pyBin.includes('python'));
+  const pyStatus = getPythonRuntimeStatus();
+  assert.equal(pyStatus.enabled, true);
+  assert.equal(pyStatus.available, true);
+  assert.equal(pyStatus.executablePath, pyBin);
+
+  // Exact reproduction of the distributed probability sum bug (0.1073, NOT 0.1072)
+  const batch = runCalculator({
+    mode: 'batch',
+    expressions: [
+      { label: 'Case 1', expression: '0.0108' },
+      { label: 'Case 2', expression: '0.0228' },
+      { label: 'Case 3', expression: '0.0028' },
+      { label: 'Case 4', expression: '0.0513' },
+      { label: 'Case 5', expression: '0.0063' },
+      { label: 'Case 6', expression: '0.0133' },
+    ],
+    sumResults: true,
+  });
+  assert.equal(batch.verificationKind, 'batch_individual');
+  assert.equal(batch.verifiedCount, 6);
+  assert.equal(batch.total, '0.1073');
+
+  const finalPct = runCalculator({ mode: 'expression', expression: '0.1073 * 0.95 * 100' });
+  assert.equal(finalPct.result, '10.1935');
+  assert.equal(finalPct.verificationKind, 'combined_expression');
+  assert.equal(classifyCalculatorExpression('0.01 + 0.02'), 'single_expression');
+  assert.equal(classifyCalculatorExpression('0.01 + 0.02 + 0.03'), 'combined_expression');
+
+  // Exact reproduction of the multilingual math glitch P(B खूबसूरती)
+  const glitch = detectUnexpectedScriptInMath(
+    'Compute $P(B)$ using P(B खूबसूरती) = 0.25.',
+    'Find the probability of event B.'
+  );
+  assert.equal(glitch.length, 1);
+  assert.equal(glitch[0].script, 'Devanagari');
+  assert.equal(glitch[0].token, 'खूबसूरती');
+
+  // Greek math symbols and legitimate user-matching scripts must NOT trigger false positives
+  assert.deepEqual(
+    detectUnexpectedScriptInMath('The value is $P(\\alpha) + \\beta = \\Sigma_i x_i$.', 'Solve for alpha and beta.'),
+    []
+  );
+  assert.deepEqual(
+    detectUnexpectedScriptInMath('समीकरण $P(खूबसूरती)$ का मान 0.25 है।', 'खूबसूरती की प्रायिकता बताएं।'),
+    []
+  );
+
+  // Tool verification traceability distinguishes exit codes, unavailable runtime, batch, and combined checks
+  const unavailMeta = describeToolExecution({
+    id: 't1',
+    toolName: 'python_compute',
+    input: { code: 'print(1)' },
+    output: null,
+    status: 'error',
+    durationMs: 4,
+    errorMessage: 'PYTHON_UNAVAILABLE: No python3 executable was found.',
+  });
+  assert.equal(unavailMeta.badgeLabel, 'Unavailable');
+  assert.equal(unavailMeta.badgeTone, 'error');
+
+  const exit1Meta = describeToolExecution({
+    id: 't2',
+    toolName: 'python_compute',
+    input: { code: '1/0' },
+    output: { exitCode: 1, timedOut: false, stdout: '', stderr: 'ZeroDivisionError' },
+    status: 'ok',
+    durationMs: 18,
+  });
+  assert.equal(exit1Meta.badgeLabel, 'Exit 1');
+  assert.equal(exit1Meta.badgeTone, 'error');
+
+  const batchSummary = summarizeTurnToolVerification([
+    { id: 't3', toolName: 'calculator', input: {}, output: batch, status: 'ok', durationMs: 3 },
+    { id: 't4', toolName: 'calculator', input: {}, output: finalPct, status: 'ok', durationMs: 2 },
+    { id: 't1', toolName: 'python_compute', input: {}, output: null, status: 'error', durationMs: 4, errorMessage: 'PYTHON_UNAVAILABLE' },
+  ]);
+  assert.equal(batchSummary.succeeded, 2);
+  assert.equal(batchSummary.failed, 1);
+  assert.equal(batchSummary.individualCalcs, 6);
+  assert.equal(batchSummary.combinedCalcs, 2);
+  assert.ok(batchSummary.summaryLine.includes('2/3 succeeded'));
+  assert.ok(batchSummary.summaryLine.includes('6 individual + 2 combined verified'));
+});
+
 
 

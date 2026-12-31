@@ -12,6 +12,7 @@ import {
 import { estimateTokens } from '../rag/chunker';
 import { searchUserDocuments } from '../rag/retriever';
 import { extractCitationsFromToolOutput } from '../tools/publicResearch';
+import { getPythonRuntimeStatus } from '../tools/pythonRunner';
 import { executeRegisteredTool, getToolDeclarations } from '../tools/registry';
 import type {
   AttachmentInput,
@@ -23,6 +24,7 @@ import type {
   ToolExecutionRecord,
 } from '../types';
 import { analyzeRoutingIntent, buildContextWindow } from './context';
+import { detectUnexpectedScriptInMath } from './integrity';
 
 // Active request cancellation registry (keyed by requestId with user ownership check)
 const activeRequests = new Map<string, { userId: string; controller: AbortController; startedAt: number }>();
@@ -253,9 +255,11 @@ export async function runInferencePipeline(input: PipelineInput): Promise<Pipeli
     routingMode = activeDecision.routingMode;
     routingReason = activeDecision.reason;
 
-    // 7. Build bounded context window with prompt-injection delimiters
+    // 7. Build bounded context window with prompt-injection delimiters & live runtime capability status
+    const pythonRuntime = getPythonRuntimeStatus();
     const ctxBuilt = buildContextWindow({
       userSystemPrompt: input.systemPrompt,
+      runtimeNotice: pythonRuntime.available ? undefined : pythonRuntime.note,
       history: historyTurns,
       memories,
       retrievedChunks,
@@ -326,12 +330,21 @@ export async function runInferencePipeline(input: PipelineInput): Promise<Pipeli
         }, 12_000);
       }
 
+      // Gently stabilize sampling temperature when auto-routing to flash-lite on reasoning/math prompts
+      const effectiveParams: GenerationParams =
+        routingMode === 'auto' && activeDecision.model.id === 'gemini-3.5-flash-lite' && intent.prefersReasoning
+          ? {
+              ...(input.params ?? {}),
+              temperature: Math.min(input.params?.temperature ?? 0.3, 0.3),
+            }
+          : input.params ?? {};
+
       const callReq = {
         requestId: input.requestId,
         model: activeDecision.model,
         systemInstruction: ctxBuilt.systemInstruction,
         messages: workingMessages,
-        params: input.params ?? {},
+        params: effectiveParams,
         tools: toolDecls,
         enableSearchGrounding: Boolean(input.enableSearchGrounding),
         signal: attemptController.signal,
@@ -506,7 +519,7 @@ export async function runInferencePipeline(input: PipelineInput): Promise<Pipeli
             userId: input.userId,
             conversationId: input.conversationId,
             requestId: input.requestId,
-            allowPython: config.enablePythonTool,
+            allowPython: pythonRuntime.available,
             allowNetwork: true,
           },
           input.enabledTools
@@ -724,6 +737,18 @@ export async function runInferencePipeline(input: PipelineInput): Promise<Pipeli
     });
   }
 
+  const integrityFindings =
+    finalStatus === 'completed' && fullContent
+      ? detectUnexpectedScriptInMath(fullContent, input.prompt)
+      : [];
+  if (integrityFindings.length > 0) {
+    logger.warn('output_script_integrity_warning', {
+      requestId: input.requestId,
+      modelId: selectedModelId,
+      findings: integrityFindings,
+    });
+  }
+
   emit('done', {
     requestId: input.requestId,
     assistantMessageId,
@@ -735,6 +760,7 @@ export async function runInferencePipeline(input: PipelineInput): Promise<Pipeli
     toolExecutions: allToolExecs,
     citations: allCitations,
     thoughtSummary,
+    integrityWarnings: integrityFindings,
   });
 
   return {

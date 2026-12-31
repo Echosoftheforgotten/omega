@@ -1,8 +1,8 @@
 import { Router } from 'express';
-import { config } from '../config';
 import { requireAuth } from '../auth';
 import { getDb, getSchemaVersion } from '../db';
 import { getProvidersHealth, listAllModels, resetProviderCooldown } from '../providers/registry';
+import { getPythonRuntimeStatus } from '../tools/pythonRunner';
 import { listToolsMetadata } from '../tools/registry';
 import type { ProviderId } from '../types';
 
@@ -21,6 +21,7 @@ healthRouter.get('/health', async (_req, res) => {
 
   const providers = await getProvidersHealth();
   const anyModelAvailable = providers.some((p) => p.available);
+  const pythonRuntime = getPythonRuntimeStatus();
 
   res.json({
     status: dbOk && anyModelAvailable ? 'healthy' : dbOk ? 'degraded' : 'error',
@@ -31,7 +32,8 @@ healthRouter.get('/health', async (_req, res) => {
       ok: dbOk,
       schemaVersion,
     },
-    pythonSandboxEnabled: config.enablePythonTool,
+    pythonSandboxEnabled: pythonRuntime.available,
+    pythonRuntime,
     providers,
   });
 });
