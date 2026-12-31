@@ -1,0 +1,6 @@
+{
+  "name": "Project Ω",
+  "description": "A complete AI workspace with genuine multi-turn language model inference, streaming, tool calling, memory, document retrieval, and verified benchmarks.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
