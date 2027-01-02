@@ -5,14 +5,22 @@ import type {
   Citation,
   Combo20Data,
   ConversationSummary,
+  DetailedRagSearchResponse,
   DocumentChunk,
   DocumentItem,
   GenerationSettings,
   MemoryCategory,
   MemoryItem,
   ModelInfo,
+  PromptCategory,
+  PromptTemplate,
   ProviderHealth,
-  RagResult,
+  PublicResearchOutput,
+  ResearchResultItem,
+  ResearchSource,
+  RetrievalBenchmarkReport,
+  RetrievalCoverageReport,
+  SearchProviderInfo,
   TokenUsage,
   ToolExecution,
   ToolMeta,
@@ -20,11 +28,36 @@ import type {
   UserProfile,
 } from '../types';
 
-// Keep optional fallback bearer token in memory only (never in localStorage)
-let inMemoryToken: string | null = null;
+const SESSION_TOKEN_STORAGE_KEY = 'omega_session_token';
+
+function readStoredSessionToken(): string | null {
+  try {
+    const val = localStorage.getItem(SESSION_TOKEN_STORAGE_KEY);
+    return val && val.trim() ? val.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+// Keep HttpOnly cookie as primary and persist the opaque revocable bearer token
+// as a reliable iframe/refresh fallback until the user explicitly signs out.
+let inMemoryToken: string | null = readStoredSessionToken();
 
 export function setSessionToken(token: string | null) {
   inMemoryToken = token;
+  try {
+    if (token) {
+      localStorage.setItem(SESSION_TOKEN_STORAGE_KEY, token);
+    } else {
+      localStorage.removeItem(SESSION_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage quota or private-mode restrictions
+  }
+}
+
+export function hasStoredSessionToken(): boolean {
+  return Boolean(inMemoryToken || readStoredSessionToken());
 }
 
 function buildHeaders(extra?: Record<string, string>): Record<string, string> {
@@ -109,9 +142,16 @@ export const api = {
       runtime: string;
       database: { engine: string; ok: boolean; schemaVersion: number };
       pythonSandboxEnabled: boolean;
+      searchProviders?: SearchProviderInfo[];
       providers: ProviderHealth[];
     }>('/api/health'),
-  models: () => apiJson<{ models: ModelInfo[]; providers: ProviderHealth[]; note: string }>('/api/models'),
+  models: () =>
+    apiJson<{
+      models: ModelInfo[];
+      providers: ProviderHealth[];
+      searchProviders?: SearchProviderInfo[];
+      note: string;
+    }>('/api/models'),
   tools: () => apiJson<{ tools: ToolMeta[] }>('/api/tools'),
   resetCooldown: (provider: string) =>
     apiJson<{ ok: boolean }>(`/api/providers/${encodeURIComponent(provider)}/reset-cooldown`, { method: 'POST' }),
@@ -131,12 +171,22 @@ export const api = {
       `/api/conversations/${encodeURIComponent(id)}`
     ),
   renameConversation: (id: string, title: string) =>
-    apiJson<{ ok: boolean }>(`/api/conversations/${encodeURIComponent(id)}`, {
+    apiJson<{ ok: boolean; title: string }>(`/api/conversations/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify({ title }),
     }),
+  pinConversation: (id: string, pinned: boolean) =>
+    apiJson<{ ok: boolean; pinned: boolean }>(`/api/conversations/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ pinned }),
+    }),
   deleteConversation: (id: string) =>
     apiJson<{ ok: boolean }>(`/api/conversations/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  forkConversation: (id: string, upToMessageId?: string, title?: string) =>
+    apiJson<{ conversation: ConversationSummary }>(`/api/conversations/${encodeURIComponent(id)}/fork`, {
+      method: 'POST',
+      body: JSON.stringify({ upToMessageId, title }),
+    }),
   editMessage: (convId: string, msgId: string, content: string, truncateAfter = false) =>
     apiJson<{ ok: boolean }>(
       `/api/conversations/${encodeURIComponent(convId)}/messages/${encodeURIComponent(msgId)}?truncateAfter=${truncateAfter}`,
@@ -185,18 +235,52 @@ export const api = {
     apiJson<{ ok: boolean }>(`/api/memory/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   // Documents / RAG
-  listDocuments: () => apiJson<{ documents: DocumentItem[] }>('/api/documents'),
-  ingestDocument: (payload: { title?: string; mimeType: string; content: string }) =>
-    apiJson<{ document: DocumentItem }>('/api/documents', { method: 'POST', body: JSON.stringify(payload) }),
+  listDocuments: () => apiJson<{ documents: DocumentItem[]; total?: number }>('/api/documents'),
+  ingestDocument: (payload: {
+    title?: string;
+    mimeType: string;
+    content: string;
+    sourceUrl?: string;
+    sourceVersion?: string;
+    allowDuplicate?: boolean;
+  }) =>
+    apiJson<{ document: DocumentItem; duplicate?: boolean }>('/api/documents', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   getDocument: (id: string) =>
-    apiJson<{ document: DocumentItem; chunks: DocumentChunk[] }>(`/api/documents/${encodeURIComponent(id)}`),
+    apiJson<{ document: DocumentItem; chunks: DocumentChunk[]; totalChunks?: number }>(
+      `/api/documents/${encodeURIComponent(id)}`
+    ),
   deleteDocument: (id: string) =>
     apiJson<{ ok: boolean }>(`/api/documents/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  searchDocuments: (query: string, topK = 5) =>
-    apiJson<{ results: RagResult[] }>('/api/documents/search', {
+  searchDocuments: (
+    query: string,
+    topK = 8,
+    opts?: { offset?: number; documentId?: string; expandTerms?: boolean; includeCoverage?: boolean }
+  ) =>
+    apiJson<DetailedRagSearchResponse>('/api/documents/search', {
+      method: 'POST',
+      body: JSON.stringify({
+        query,
+        topK,
+        offset: opts?.offset ?? 0,
+        documentId: opts?.documentId,
+        expandTerms: opts?.expandTerms ?? true,
+        includeCoverage: opts?.includeCoverage ?? true,
+      }),
+    }),
+  diagnoseDocuments: (query: string, topK = 8) =>
+    apiJson<{ report: RetrievalCoverageReport }>('/api/documents/diagnose', {
       method: 'POST',
       body: JSON.stringify({ query, topK }),
     }),
+  recoverDocumentMetadata: () =>
+    apiJson<{
+      summary: { inspected: number; recovered: number; markedUnavailable: number; sectionsUpdated: number };
+    }>('/api/documents/recover-metadata', { method: 'POST' }),
+  runRetrievalBenchmark: () =>
+    apiJson<{ report: RetrievalBenchmarkReport }>('/api/documents/benchmark', { method: 'POST' }),
 
   // Benchmarks & Usage
   getCombo20: () => apiJson<{ combo20: Combo20Data }>('/api/benchmarks/combo20'),
@@ -208,6 +292,40 @@ export const api = {
   getLatestBenchmark: () => apiJson<{ report: BenchmarkReport | null }>('/api/benchmarks/latest'),
   runBenchmark: () => apiJson<{ report: BenchmarkReport }>('/api/benchmarks/run', { method: 'POST' }),
   getUsage: () => apiJson<UsageSummary>('/api/usage'),
+
+  // Direct keyless public research explorer
+  runResearch: (query: string, source: ResearchSource = 'auto', limit = 5) =>
+    apiJson<PublicResearchOutput>('/api/research', {
+      method: 'POST',
+      body: JSON.stringify({ query, source, limit }),
+    }),
+  saveResearchToKnowledge: (item: ResearchResultItem, fetchFullPage = true) =>
+    apiJson<{ document: DocumentItem; fetchedFullPage: boolean }>('/api/research/save', {
+      method: 'POST',
+      body: JSON.stringify({
+        title: item.title,
+        url: item.url,
+        snippet: item.snippet,
+        source: item.source,
+        publishedAt: item.publishedAt,
+        fetchFullPage,
+      }),
+    }),
+
+  // Prompt library templates
+  listPrompts: () => apiJson<{ prompts: PromptTemplate[] }>('/api/prompts'),
+  createPrompt: (payload: { title: string; category: PromptCategory; content: string }) =>
+    apiJson<{ prompt: PromptTemplate }>('/api/prompts', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updatePrompt: (id: string, payload: { title?: string; category?: PromptCategory; content?: string }) =>
+    apiJson<{ prompt: PromptTemplate }>(`/api/prompts/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deletePrompt: (id: string) =>
+    apiJson<{ ok: boolean }>(`/api/prompts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   // Cancellation
   cancelChat: (requestId: string) =>
@@ -246,6 +364,11 @@ export interface StreamHandlers {
     usage: TokenUsage;
     toolExecutions: ToolExecution[];
     citations: Citation[];
+    citationValidation?: {
+      validCount: number;
+      invalidCount: number;
+      invalidReferences: Array<{ rawMatch: string; reason: string }>;
+    };
     thoughtSummary: string;
   }) => void;
   onError?: (message: string) => void;
@@ -298,6 +421,7 @@ export async function streamChatRequest(
       enableRag: settings.enableRag,
       enableMemory: settings.enableMemory,
       enableSearchGrounding: settings.enableSearchGrounding,
+      strictEvidenceMode: Boolean(settings.strictEvidenceMode),
       skipPersistUserMessage: payload.skipPersistUserMessage,
       params,
     }),

@@ -10,6 +10,11 @@ import {
   selectModel,
 } from '../providers/registry';
 import { estimateTokens } from '../rag/chunker';
+import {
+  buildFallbackEvidenceReport,
+  EvidenceRegistry,
+  validateCitationsInText,
+} from '../rag/citations';
 import { searchUserDocuments } from '../rag/retriever';
 import { extractCitationsFromToolOutput } from '../tools/publicResearch';
 import { getPythonRuntimeStatus } from '../tools/pythonRunner';
@@ -18,12 +23,19 @@ import type {
   AttachmentInput,
   ChatTurnMessage,
   CitationSource,
+  CitationValidationResult,
   GenerationParams,
   RetrievedChunk,
   TokenUsage,
   ToolExecutionRecord,
 } from '../types';
-import { analyzeRoutingIntent, buildContextWindow } from './context';
+import {
+  analyzeRoutingIntent,
+  buildContextWindow,
+  buildHistoryFromDbRows,
+  resolveRequestTimeoutMs,
+  type DbHistoryMessageRow,
+} from './context';
 import { detectUnexpectedScriptInMath } from './integrity';
 
 // Active request cancellation registry (keyed by requestId with user ownership check)
@@ -85,6 +97,7 @@ export interface PipelineInput {
   enableRag?: boolean;
   enableMemory?: boolean;
   enableSearchGrounding?: boolean;
+  strictEvidenceMode?: boolean;
   skipPersistUserMessage?: boolean;
   stream: boolean;
   onSseEvent?: (event: string, data: Record<string, unknown>) => void;
@@ -104,6 +117,7 @@ export interface PipelineOutput {
   toolExecutions: ToolExecutionRecord[];
   citations: CitationSource[];
   retrievedChunks: RetrievedChunk[];
+  citationValidation?: CitationValidationResult;
   usage: TokenUsage;
   latencyMs: number;
   firstTokenMs: number | null;
@@ -138,8 +152,13 @@ export async function runInferencePipeline(input: PipelineInput): Promise<Pipeli
     throw new ProviderError(gate.reason, 'gemini', gate.status, false, 'USER_RATE_LIMITED');
   }
 
+  const effectiveTimeoutMs = resolveRequestTimeoutMs(config.requestTimeoutMs, input.params?.thinkingLevel);
   const controller = new AbortController();
-  const timeoutTimer = setTimeout(() => controller.abort(), config.requestTimeoutMs);
+  let timedOut = false;
+  const timeoutTimer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, effectiveTimeoutMs);
   activeRequests.set(input.requestId, { userId: input.userId, controller, startedAt: startTime });
 
   let firstTokenMs: number | null = null;
@@ -162,6 +181,9 @@ export async function runInferencePipeline(input: PipelineInput): Promise<Pipeli
   let finalError: string | undefined;
   let errorStatusCode: number | undefined;
   let retrievedChunks: RetrievedChunk[] = [];
+  const strictEvidenceMode = Boolean(input.strictEvidenceMode);
+  const evidenceRegistry = new EvidenceRegistry();
+  let citationValidation: CitationValidationResult | undefined;
 
   try {
     // 3. Persist user message (unless regenerating an existing turn)
@@ -198,19 +220,16 @@ export async function runInferencePipeline(input: PipelineInput): Promise<Pipeli
       }
     }
 
-    // 4. Retrieve conversation history (strictly scoped to user & conversation)
+    // 4. Retrieve conversation history (strictly scoped to user & conversation; preserve interrupted turns with partial output/thoughts)
     const histRows = db
       .prepare(
-        `SELECT role, content FROM messages
-         WHERE conversation_id = ? AND user_id = ? AND status = 'completed'
+        `SELECT role, content, status, thought_summary, tool_executions_json FROM messages
+         WHERE conversation_id = ? AND user_id = ?
          ORDER BY created_at ASC`
       )
-      .all(input.conversationId, input.userId);
+      .all(input.conversationId, input.userId) as unknown as DbHistoryMessageRow[];
 
-    const historyTurns: ChatTurnMessage[] = histRows.map((r) => ({
-      role: String(r.role) as ChatTurnMessage['role'],
-      content: String(r.content),
-    }));
+    const historyTurns: ChatTurnMessage[] = buildHistoryFromDbRows(histRows);
 
     // Attach multimodal files to the latest user turn in-memory
     if (input.attachments?.length && historyTurns.length > 0) {
@@ -222,15 +241,33 @@ export async function runInferencePipeline(input: PipelineInput): Promise<Pipeli
       }
     }
 
-    // 5. Retrieve relevant long-term memories & RAG documents
-    const memories =
-      input.enableMemory !== false
-        ? retrieveRelevantMemories(input.userId, input.prompt, input.conversationId, 8)
-        : [];
+    // Strict indexed-only evidence mode is enforced architecturally (not by prompt alone)
+    const effectiveEnableMemory = strictEvidenceMode ? false : input.enableMemory !== false;
+    const effectiveEnableRag = strictEvidenceMode ? true : input.enableRag !== false;
+    const effectiveSearchGrounding = strictEvidenceMode ? false : Boolean(input.enableSearchGrounding);
+    const effectiveEnabledTools = strictEvidenceMode
+      ? (input.enabledTools ?? ['document_search']).filter(
+          (t) => t !== 'public_research' && t !== 'fetch_url'
+        )
+      : input.enabledTools;
+    const requestedMaxTokens = input.params?.maxOutputTokens;
+    const effectiveParamsBase: GenerationParams = strictEvidenceMode
+      ? {
+          ...(input.params ?? {}),
+          maxOutputTokens: requestedMaxTokens ? Math.min(requestedMaxTokens, 8192) : 8192,
+        }
+      : input.params ?? {};
 
-    if (input.enableRag !== false) {
+    // 5. Retrieve relevant long-term memories & RAG documents (full-index hybrid retrieval)
+    const memories = effectiveEnableMemory
+      ? retrieveRelevantMemories(input.userId, input.prompt, input.conversationId, 8)
+      : [];
+
+    if (effectiveEnableRag) {
       try {
-        retrievedChunks = await searchUserDocuments(input.userId, input.prompt, 4);
+        const ragTopK = strictEvidenceMode ? 10 : 6;
+        retrievedChunks = await searchUserDocuments(input.userId, input.prompt, ragTopK);
+        evidenceRegistry.add(retrievedChunks);
       } catch (err) {
         logger.warn('rag_retrieval_failed', { reason: err instanceof Error ? err.message : String(err) });
       }
@@ -239,11 +276,11 @@ export async function runInferencePipeline(input: PipelineInput): Promise<Pipeli
     // 6. Select model via intelligent router (respects explicit user selection)
     const hasImage = Boolean(input.attachments?.some((a) => a.kind === 'image'));
     const intent = analyzeRoutingIntent(input.prompt, hasImage);
-    const toolDecls = getToolDeclarations(input.enabledTools);
+    const toolDecls = getToolDeclarations(effectiveEnabledTools);
     let activeDecision = selectModel({
       explicitModelId: input.modelId || 'auto',
       requiresVision: intent.requiresVision,
-      requiresTools: toolDecls.length > 0 && (input.enabledTools?.length ?? 1) > 0,
+      requiresTools: toolDecls.length > 0 && (effectiveEnabledTools?.length ?? 1) > 0,
       prefersReasoning: intent.prefersReasoning,
       prefersCoding: intent.prefersCoding,
       estimatedContextTokens: estimateTokens(input.prompt) + historyTurns.reduce((a, b) => a + estimateTokens(b.content), 0),
@@ -263,8 +300,9 @@ export async function runInferencePipeline(input: PipelineInput): Promise<Pipeli
       history: historyTurns,
       memories,
       retrievedChunks,
+      strictEvidenceMode,
       contextWindow: activeDecision.model.contextWindow,
-      reserveOutputTokens: input.params?.maxOutputTokens || Math.min(4096, activeDecision.model.maxOutputTokens),
+      reserveOutputTokens: effectiveParamsBase.maxOutputTokens || Math.min(4096, activeDecision.model.maxOutputTokens),
     });
 
     const emitMeta = () => {
@@ -280,7 +318,10 @@ export async function runInferencePipeline(input: PipelineInput): Promise<Pipeli
         nativeStreaming: activeDecision.model.capabilities.streaming,
         truncatedMessageCount: ctxBuilt.truncatedMessageCount,
         memoryCount: memories.length,
+        strictEvidenceMode,
         ragSources: retrievedChunks.map((c) => ({
+          documentId: c.documentId,
+          chunkId: c.chunkId,
           documentTitle: c.documentTitle,
           chunkIndex: c.chunkIndex,
           score: c.score,
@@ -290,13 +331,13 @@ export async function runInferencePipeline(input: PipelineInput): Promise<Pipeli
     };
     emitMeta();
 
-    // Record document citations immediately when RAG chunks are used
+    // Record document citations immediately when RAG chunks are used (consistent 0-based chunkIndex!)
     for (const c of retrievedChunks) {
       const docUrl = `doc://${c.documentId}#chunk-${c.chunkIndex}`;
       if (!seenCitationUrls.has(docUrl)) {
         seenCitationUrls.add(docUrl);
         allCitations.push({
-          title: `${c.documentTitle} (chunk ${c.chunkIndex + 1})`,
+          title: `${c.documentTitle} [${c.documentId} | ${c.chunkId} | chunk ${c.chunkIndex}]`,
           url: docUrl,
           sourceType: 'document',
           snippet: c.content.slice(0, 180),
@@ -316,28 +357,35 @@ export async function runInferencePipeline(input: PipelineInput): Promise<Pipeli
       }
 
       let emittedAnyDelta = false;
+      let roundStreamedThought = '';
       const attemptController = new AbortController();
       const onParentAbort = () => attemptController.abort();
       controller.signal.addEventListener('abort', onParentAbort, { once: true });
       let primaryTimedOut = false;
       let primaryFirstTokenTimer: ReturnType<typeof setTimeout> | null = null;
-      if (round === 0 && !fallbackUsed && routingMode === 'auto') {
+      const firstTokenWaitMs =
+        round > 0
+          ? 25_000
+          : input.params?.thinkingLevel === 'high' || intent.prefersReasoning
+            ? 20_000
+            : 12_000;
+      if (!fallbackUsed && routingMode === 'auto') {
         primaryFirstTokenTimer = setTimeout(() => {
           if (!emittedAnyDelta && !controller.signal.aborted) {
             primaryTimedOut = true;
             attemptController.abort();
           }
-        }, 12_000);
+        }, firstTokenWaitMs);
       }
 
       // Gently stabilize sampling temperature when auto-routing to flash-lite on reasoning/math prompts
       const effectiveParams: GenerationParams =
         routingMode === 'auto' && activeDecision.model.id === 'gemini-3.5-flash-lite' && intent.prefersReasoning
           ? {
-              ...(input.params ?? {}),
-              temperature: Math.min(input.params?.temperature ?? 0.3, 0.3),
+              ...effectiveParamsBase,
+              temperature: Math.min(effectiveParamsBase.temperature ?? 0.3, 0.3),
             }
-          : input.params ?? {};
+          : effectiveParamsBase;
 
       const callReq = {
         requestId: input.requestId,
@@ -346,7 +394,7 @@ export async function runInferencePipeline(input: PipelineInput): Promise<Pipeli
         messages: workingMessages,
         params: effectiveParams,
         tools: toolDecls,
-        enableSearchGrounding: Boolean(input.enableSearchGrounding),
+        enableSearchGrounding: effectiveSearchGrounding,
         signal: attemptController.signal,
         onEvent: (ev: import('../types').AdapterStreamEvent) => {
           if (ev.type === 'text_delta' && ev.text) {
@@ -364,9 +412,10 @@ export async function runInferencePipeline(input: PipelineInput): Promise<Pipeli
               clearTimeout(primaryFirstTokenTimer);
               primaryFirstTokenTimer = null;
             }
-            if (round > 0 && thoughtSummary && !thoughtSummary.endsWith('\n')) {
+            if (!roundStreamedThought && thoughtSummary && !thoughtSummary.endsWith('\n')) {
               emit('thought', { text: '\n\n' });
             }
+            roundStreamedThought += ev.text;
             emit('thought', { text: ev.text });
           }
         },
@@ -444,9 +493,15 @@ export async function runInferencePipeline(input: PipelineInput): Promise<Pipeli
           }
 
           if (!recovered || !result) {
+            if (roundStreamedThought.trim()) {
+              thoughtSummary = thoughtSummary ? `${thoughtSummary}\n\n${roundStreamedThought.trim()}` : roundStreamedThought.trim();
+            }
             throw roundErr;
           }
         } else {
+          if (roundStreamedThought.trim()) {
+            thoughtSummary = thoughtSummary ? `${thoughtSummary}\n\n${roundStreamedThought.trim()}` : roundStreamedThought.trim();
+          }
           throw roundErr;
         }
       } finally {
@@ -462,8 +517,9 @@ export async function runInferencePipeline(input: PipelineInput): Promise<Pipeli
       if (!input.stream && result.text) {
         fullContent += result.text;
       }
-      if (result.thoughtSummary) {
-        thoughtSummary = thoughtSummary ? `${thoughtSummary}\n${result.thoughtSummary}` : result.thoughtSummary;
+      const roundThought = result.thoughtSummary || roundStreamedThought.trim();
+      if (roundThought) {
+        thoughtSummary = thoughtSummary ? `${thoughtSummary}\n\n${roundThought}` : roundThought;
       }
       for (const c of result.citations) {
         if (!seenCitationUrls.has(c.url)) {
@@ -520,20 +576,38 @@ export async function runInferencePipeline(input: PipelineInput): Promise<Pipeli
             conversationId: input.conversationId,
             requestId: input.requestId,
             allowPython: pythonRuntime.available,
-            allowNetwork: true,
+            allowNetwork: !strictEvidenceMode,
           },
-          input.enabledTools
+          effectiveEnabledTools
         );
         allToolExecs.push(execRec);
         emit('tool_result', { execution: execRec });
 
         if (execRec.status === 'ok') {
-          const toolCitations = extractCitationsFromToolOutput(execRec.toolName, execRec.output);
-          for (const c of toolCitations) {
-            if (!seenCitationUrls.has(c.url)) {
-              seenCitationUrls.add(c.url);
-              allCitations.push(c);
-              emit('citation', { citation: c });
+          if (execRec.toolName === 'document_search') {
+            evidenceRegistry.addFromToolOutput(execRec.toolName, execRec.output);
+            for (const c of evidenceRegistry.getAll()) {
+              const docUrl = `doc://${c.documentId}#chunk-${c.chunkIndex}`;
+              if (!seenCitationUrls.has(docUrl)) {
+                seenCitationUrls.add(docUrl);
+                const cit: CitationSource = {
+                  title: `${c.documentTitle} [${c.documentId} | ${c.chunkId} | chunk ${c.chunkIndex}]`,
+                  url: docUrl,
+                  sourceType: 'document',
+                  snippet: c.content.slice(0, 180),
+                };
+                allCitations.push(cit);
+                emit('citation', { citation: cit });
+              }
+            }
+          } else {
+            const toolCitations = extractCitationsFromToolOutput(execRec.toolName, execRec.output);
+            for (const c of toolCitations) {
+              if (!seenCitationUrls.has(c.url)) {
+                seenCitationUrls.add(c.url);
+                allCitations.push(c);
+                emit('citation', { citation: c });
+              }
             }
           }
         }
@@ -587,20 +661,33 @@ export async function runInferencePipeline(input: PipelineInput): Promise<Pipeli
             fullContent += ev.text;
             emit('delta', { text: ev.text });
           } else if (ev.type === 'thought_delta' && ev.text) {
-            if (thoughtSummary && !thoughtSummary.endsWith('\n')) {
+            if (!synthRoundThought && thoughtSummary && !thoughtSummary.endsWith('\n')) {
               emit('thought', { text: '\n\n' });
             }
+            synthRoundThought += ev.text;
             emit('thought', { text: ev.text });
           }
         },
       };
-      const synthResult = input.stream
-        ? await activeDecision.adapter.generateStream(synthReq)
-        : await activeDecision.adapter.generate(synthReq);
+      let synthRoundThought = '';
+      let synthResult: import('../types').AdapterGenerateResult;
+      try {
+        synthResult = input.stream
+          ? await activeDecision.adapter.generateStream(synthReq)
+          : await activeDecision.adapter.generate(synthReq);
+      } catch (synthErr) {
+        if (synthRoundThought.trim()) {
+          thoughtSummary = thoughtSummary
+            ? `${thoughtSummary}\n\n${synthRoundThought.trim()}`
+            : synthRoundThought.trim();
+        }
+        throw synthErr;
+      }
       nativeStreaming = synthResult.nativeStreaming;
       if (!input.stream && synthResult.text) fullContent += synthResult.text;
-      if (synthResult.thoughtSummary) {
-        thoughtSummary = thoughtSummary ? `${thoughtSummary}\n${synthResult.thoughtSummary}` : synthResult.thoughtSummary;
+      const mergedSynthThought = synthResult.thoughtSummary || synthRoundThought.trim();
+      if (mergedSynthThought) {
+        thoughtSummary = thoughtSummary ? `${thoughtSummary}\n\n${mergedSynthThought}` : mergedSynthThought;
       }
       if (synthResult.usage.inputTokens !== null) totalInputTokens += synthResult.usage.inputTokens;
       else {
@@ -615,21 +702,50 @@ export async function runInferencePipeline(input: PipelineInput): Promise<Pipeli
     }
 
     if (finalStatus === 'completed' && !fullContent.trim()) {
-      finalStatus = 'error';
-      errorStatusCode = 502;
-      finalError =
-        allToolExecs.length > 0
-          ? 'The model finished running tools but returned no final answer text. Please retry.'
-          : thoughtSummary
-            ? 'The model ended after its reasoning summary without producing answer text. Try retrying, increasing Max output tokens in Settings, or lowering Reasoning depth.'
-            : 'The model returned an empty response. Please retry or switch models.';
+      if (evidenceRegistry.size > 0) {
+        const fallbackText = buildFallbackEvidenceReport({
+          query: input.prompt,
+          chunks: evidenceRegistry.getAll(),
+          reason: allToolExecs.length > 0 ? 'model finished tools without final prose' : 'empty final response',
+          strictEvidenceMode,
+        });
+        fullContent = fallbackText;
+        emit('delta', { text: fallbackText });
+        finalStatus = 'completed';
+      } else {
+        finalStatus = 'error';
+        errorStatusCode = 502;
+        finalError =
+          allToolExecs.length > 0
+            ? 'The model finished running tools but returned no final answer text. Please retry.'
+            : thoughtSummary
+              ? 'The model ended after its reasoning summary without producing answer text. Try retrying, increasing Max output tokens in Settings, or lowering Reasoning depth.'
+              : 'The model returned an empty response. Please retry or switch models.';
+      }
     } else {
       const latencyMs = Date.now() - startTime;
       recordProviderSuccess(activeDecision.model.provider, latencyMs);
     }
   } catch (err) {
     const latencyMs = Date.now() - startTime;
-    if (controller.signal.aborted || (err instanceof ProviderError && err.errorCode === 'CANCELLED')) {
+    if (timedOut) {
+      const secs = Math.round(effectiveTimeoutMs / 1000);
+      finalStatus = 'error';
+      errorStatusCode = 504;
+      finalError = fullContent.trim()
+        ? `Timed out after ${secs}s before finishing. Partial response was preserved above — send "continue" or lower Reasoning depth (Medium/Low).`
+        : `Timed out after ${secs}s while reasoning before answer text started. Try retrying at Medium or Low reasoning effort, increasing Max output tokens in Settings, or splitting the prompt into smaller parts.`;
+      logger.warn('inference_pipeline_timeout', {
+        requestId: input.requestId,
+        provider: selectedProvider,
+        modelId: selectedModelId,
+        latencyMs,
+        effectiveTimeoutMs,
+        thinkingLevel: input.params?.thinkingLevel ?? null,
+        thoughtSummaryChars: thoughtSummary.length,
+        partialContentChars: fullContent.length,
+      });
+    } else if (controller.signal.aborted || (err instanceof ProviderError && err.errorCode === 'CANCELLED')) {
       finalStatus = 'cancelled';
       finalError = 'Generation cancelled.';
     } else {
@@ -653,6 +769,20 @@ export async function runInferencePipeline(input: PipelineInput): Promise<Pipeli
         latencyMs,
         error: finalError,
       });
+      // Preserve retrieved evidence as a verified fallback answer if model synthesis failed after retrieval
+      if (!fullContent.trim() && evidenceRegistry.size > 0) {
+        const fallbackText = buildFallbackEvidenceReport({
+          query: input.prompt,
+          chunks: evidenceRegistry.getAll(),
+          reason: finalError,
+          strictEvidenceMode,
+        });
+        fullContent = fallbackText;
+        emit('delta', { text: fallbackText });
+        finalStatus = 'completed';
+        finalError = undefined;
+        errorStatusCode = undefined;
+      }
     }
   } finally {
     clearTimeout(timeoutTimer);
@@ -749,6 +879,19 @@ export async function runInferencePipeline(input: PipelineInput): Promise<Pipeli
     });
   }
 
+  // Validate document/chunk citations against exact retrieved evidence registry
+  if (finalStatus === 'completed' && fullContent && (evidenceRegistry.size > 0 || strictEvidenceMode)) {
+    citationValidation = validateCitationsInText(fullContent, evidenceRegistry);
+    if (citationValidation.invalidCount > 0) {
+      logger.warn('citation_validation_mismatch', {
+        requestId: input.requestId,
+        modelId: selectedModelId,
+        invalidCount: citationValidation.invalidCount,
+        invalidReferences: citationValidation.invalidReferences,
+      });
+    }
+  }
+
   emit('done', {
     requestId: input.requestId,
     assistantMessageId,
@@ -761,6 +904,7 @@ export async function runInferencePipeline(input: PipelineInput): Promise<Pipeli
     citations: allCitations,
     thoughtSummary,
     integrityWarnings: integrityFindings,
+    citationValidation,
   });
 
   return {
@@ -777,6 +921,7 @@ export async function runInferencePipeline(input: PipelineInput): Promise<Pipeli
     toolExecutions: allToolExecs,
     citations: allCitations,
     retrievedChunks,
+    citationValidation,
     usage,
     latencyMs: totalLatencyMs,
     firstTokenMs,

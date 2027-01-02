@@ -3,6 +3,7 @@ import { Calculator, ChevronDown, ChevronRight, ExternalLink, Globe, Terminal, W
 import type { ToolExecution } from '../types';
 import { formatLatency, isSafeHref } from '../utils/format';
 import { describeToolExecution } from '../utils/toolVerification';
+import { DataChart } from './DataChart';
 
 interface ToolCallCardProps {
   execution: ToolExecution;
@@ -62,6 +63,12 @@ export function ToolCallCard({ execution, defaultOpen = true }: ToolCallCardProp
 
   const research = getResearchPreview(execution);
   const meta = describeToolExecution(execution);
+  const csvInput =
+    execution.toolName === 'data_analysis' &&
+    execution.status === 'ok' &&
+    typeof execution.input?.csv === 'string'
+      ? execution.input.csv
+      : null;
 
   const statusColor =
     meta.badgeTone === 'ok'
@@ -300,6 +307,24 @@ export function ToolCallCard({ execution, defaultOpen = true }: ToolCallCardProp
                 </button>
               </div>
 
+              {showRaw && (
+                <pre className="font-mono text-[11px] bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md p-2.5 overflow-x-auto text-slate-800 dark:text-slate-200 max-h-60">
+                  {JSON.stringify(execution.output, null, 2)}
+                </pre>
+              )}
+            </div>
+          ) : csvInput ? (
+            <div className="space-y-2.5">
+              <DataChart csv={csvInput} compact />
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => setShowRaw((v) => !v)}
+                  className="text-[11px] text-blue-700 dark:text-blue-400 hover:underline font-medium"
+                >
+                  {showRaw ? 'Hide summary JSON' : 'Show summary JSON'}
+                </button>
+              </div>
               {showRaw && (
                 <pre className="font-mono text-[11px] bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md p-2.5 overflow-x-auto text-slate-800 dark:text-slate-200 max-h-60">
                   {JSON.stringify(execution.output, null, 2)}

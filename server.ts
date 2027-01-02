@@ -5,6 +5,7 @@ import express from 'express';
 import { config } from './server/config';
 import { initDb } from './server/db';
 import { logger } from './server/logger';
+import { recoverBoilerplateDocumentMetadata } from './server/rag/retriever';
 import { authRouter } from './server/routes/authRoutes';
 import { benchmarkRouter } from './server/routes/benchmarkRoutes';
 import { chatRouter } from './server/routes/chatRoutes';
@@ -12,10 +13,22 @@ import { conversationRouter } from './server/routes/conversationRoutes';
 import { documentRouter } from './server/routes/documentRoutes';
 import { healthRouter } from './server/routes/healthRoutes';
 import { memoryRouter } from './server/routes/memoryRoutes';
+import { promptRouter } from './server/routes/promptRoutes';
+import { researchRouter } from './server/routes/researchRoutes';
 import { usageRouter } from './server/routes/usageRoutes';
 
 async function bootstrap() {
   initDb();
+  try {
+    const recovery = recoverBoilerplateDocumentMetadata();
+    if (recovery.inspected > 0) {
+      logger.info('rag_metadata_recovery_startup', recovery);
+    }
+  } catch (err) {
+    logger.warn('rag_metadata_recovery_failed', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
 
   const app = express();
   app.set('trust proxy', 1);
@@ -25,7 +38,7 @@ async function bootstrap() {
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(self), geolocation=()');
     next();
   });
 
@@ -37,8 +50,10 @@ async function bootstrap() {
   app.use('/api/conversations', conversationRouter);
   app.use('/api/chat', chatRouter);
   app.use('/api/memory', memoryRouter);
+  app.use('/api/prompts', promptRouter);
   app.use('/api/documents', documentRouter);
   app.use('/api/benchmarks', benchmarkRouter);
+  app.use('/api/research', researchRouter);
   app.use('/api/usage', usageRouter);
 
   // Unknown API routes return clean JSON 404

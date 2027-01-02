@@ -175,14 +175,79 @@ export interface DocumentRecord {
   chunkCount: number;
   embeddingMethod: 'gemini-embedding-2' | 'lexical-tfidf';
   createdAt: string;
+  updatedAt?: string;
+  sourceUrl?: string | null;
+  sourceVersion?: string | null;
+  contentHash?: string;
+  metadataRecovered?: boolean;
+  metadataStatus?: 'original' | 'recovered' | 'unavailable';
+}
+
+export interface ScoreBreakdown {
+  bm25: number;
+  phrase: number;
+  expansion: number;
+  vector: number;
+  combined: number;
 }
 
 export interface RetrievedChunk {
   chunkId: string;
   documentId: string;
   documentTitle: string;
+  sourceUrl?: string | null;
+  sectionTitle?: string | null;
+  subsectionTitle?: string | null;
   chunkIndex: number;
   content: string;
   score: number;
   method: 'vector' | 'lexical' | 'hybrid';
+  matchedTerms?: string[];
+  scoreBreakdown?: ScoreBreakdown;
+}
+
+export type CoverageStatus = 'FOUND' | 'RANKING_GAP' | 'ABSENT';
+
+export interface RetrievalCoverageReport {
+  originalQuery: string;
+  normalizedQuery: string;
+  expandedTerms: string[];
+  status: CoverageStatus;
+  statusExplanation: string;
+  totalDocuments: number;
+  totalChunks: number;
+  chunksScanned: number;
+  completeScan: boolean;
+  exactHitCount: number;
+  expandedHitCount: number;
+  topKHits: number;
+  duplicateCandidatesRemoved: number;
+  matchingDocuments: Array<{
+    documentId: string;
+    documentTitle: string;
+    hitCount: number;
+    sampleChunkIndexes: number[];
+    sampleSections: string[];
+  }>;
+  searchTimestamp: string;
+}
+
+export interface CitationValidationFinding {
+  rawMatch: string;
+  documentId?: string;
+  chunkId?: string;
+  chunkIndex?: number;
+  reason: 'unknown_document' | 'unknown_chunk' | 'chunk_index_mismatch' | 'document_chunk_mismatch' | 'title_mismatch';
+}
+
+export interface CitationValidationResult {
+  validCount: number;
+  invalidCount: number;
+  validReferences: Array<{
+    documentId: string;
+    chunkId?: string;
+    chunkIndex?: number;
+    documentTitle: string;
+  }>;
+  invalidReferences: CitationValidationFinding[];
 }

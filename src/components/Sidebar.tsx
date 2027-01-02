@@ -1,14 +1,18 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   Activity,
   BookOpen,
   Brain,
   Check,
+  Compass,
   FlaskConical,
   LogOut,
   MessageSquare,
   Moon,
+  PanelLeftClose,
   Pencil,
+  Pin,
+  PinOff,
   Plus,
   Search,
   Settings,
@@ -17,11 +21,14 @@ import {
   X,
 } from 'lucide-react';
 import type { ConversationSummary, UserProfile, WorkspaceView } from '../types';
+import { groupConversationsByDate } from '../utils/chatHelpers';
 import { formatRelativeTime } from '../utils/format';
 
 interface SidebarProps {
   open: boolean;
   onCloseMobile: () => void;
+  collapsed?: boolean;
+  onToggleCollapse?: () => void;
   user: UserProfile;
   view: WorkspaceView;
   onSelectView: (v: WorkspaceView) => void;
@@ -32,7 +39,9 @@ interface SidebarProps {
   onNewChat: () => void;
   onSelectConversation: (id: string) => void;
   onRenameConversation: (id: string, title: string) => void;
+  onTogglePinConversation?: (id: string, pinned: boolean) => void;
   onDeleteConversation: (id: string) => void;
+  onOpenCommandPalette?: () => void;
   darkMode: boolean;
   onToggleTheme: () => void;
   onOpenSettings: () => void;
@@ -42,6 +51,7 @@ interface SidebarProps {
 
 const NAV_ITEMS: Array<{ id: WorkspaceView; label: string; icon: typeof MessageSquare }> = [
   { id: 'chat', label: 'Chat', icon: MessageSquare },
+  { id: 'research', label: 'Research', icon: Compass },
   { id: 'memory', label: 'Memory', icon: Brain },
   { id: 'knowledge', label: 'Knowledge', icon: BookOpen },
   { id: 'models', label: 'Models & Usage', icon: Activity },
@@ -51,6 +61,8 @@ const NAV_ITEMS: Array<{ id: WorkspaceView; label: string; icon: typeof MessageS
 export function Sidebar({
   open,
   onCloseMobile,
+  collapsed = false,
+  onToggleCollapse,
   user,
   view,
   onSelectView,
@@ -61,7 +73,9 @@ export function Sidebar({
   onNewChat,
   onSelectConversation,
   onRenameConversation,
+  onTogglePinConversation,
   onDeleteConversation,
+  onOpenCommandPalette,
   darkMode,
   onToggleTheme,
   onOpenSettings,
@@ -71,6 +85,11 @@ export function Sidebar({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  const groupedConversations = useMemo(
+    () => groupConversationsByDate(conversations),
+    [conversations]
+  );
 
   const commitRename = (id: string) => {
     const trimmed = editTitle.trim();
@@ -98,6 +117,17 @@ export function Sidebar({
             <Plus className="w-3.5 h-3.5" />
             <span>New chat</span>
           </button>
+          {onToggleCollapse && (
+            <button
+              type="button"
+              onClick={onToggleCollapse}
+              aria-label="Collapse sidebar"
+              title="Collapse sidebar"
+              className="hidden lg:inline-flex p-1.5 rounded-lg text-slate-500 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors"
+            >
+              <PanelLeftClose className="w-4 h-4" />
+            </button>
+          )}
           <button
             type="button"
             onClick={onCloseMobile}
@@ -136,7 +166,7 @@ export function Sidebar({
       </nav>
 
       {/* Conversation search */}
-      <div className="px-3 pt-3 pb-2">
+      <div className="px-3 pt-3 pb-2 space-y-1.5">
         <div className="relative">
           <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
@@ -144,126 +174,170 @@ export function Sidebar({
             type="search"
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
-            placeholder="Search chats (Ctrl+K)"
+            placeholder="Search chats & messages"
             aria-label="Search conversations"
             className="w-full pl-8 pr-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-700/20 focus:border-blue-700 dark:focus:border-blue-400"
           />
         </div>
+        {onOpenCommandPalette && (
+          <button
+            type="button"
+            onClick={() => {
+              onCloseMobile();
+              onOpenCommandPalette();
+            }}
+            className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-[11px] text-slate-500 dark:text-slate-400 hover:bg-slate-200/60 dark:hover:bg-slate-800/60 hover:text-slate-800 dark:hover:text-slate-200 transition-colors"
+          >
+            <span>Quick jump</span>
+            <kbd className="font-mono text-[10px] px-1 py-0.5 rounded border border-slate-300/80 dark:border-slate-700">
+              Ctrl+K
+            </kbd>
+          </button>
+        )}
       </div>
 
-      {/* Recent conversations */}
-      <div className="flex-1 overflow-y-auto px-2.5 pb-3 space-y-0.5">
-        <div className="px-2 py-1.5 text-[11px] font-medium text-slate-500 dark:text-slate-400">
-          Recent conversations
-        </div>
+      {/* Date-grouped conversations */}
+      <div className="flex-1 overflow-y-auto px-2.5 pb-3 space-y-3">
         {conversations.length === 0 ? (
-          <p className="px-2 py-4 text-xs text-slate-500 dark:text-slate-400">
-            {searchQuery ? 'No matching conversations.' : 'Start a conversation to build history.'}
-          </p>
+          <div className="space-y-1">
+            <div className="px-2 py-1 text-[11px] font-medium text-slate-500 dark:text-slate-400">
+              Recent conversations
+            </div>
+            <p className="px-2 py-3 text-xs text-slate-500 dark:text-slate-400">
+              {searchQuery ? 'No matching conversations.' : 'Start a conversation to build history.'}
+            </p>
+          </div>
         ) : (
-          conversations.map((conv) => {
-            const active = view === 'chat' && conv.id === activeConversationId;
-            const isEditing = editingId === conv.id;
+          groupedConversations.map((group) => (
+            <div key={group.label} className="space-y-0.5">
+              <div className="px-2 py-1 text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                {group.label}
+              </div>
+              {group.items.map((conv) => {
+                const active = view === 'chat' && conv.id === activeConversationId;
+                const isEditing = editingId === conv.id;
 
-            return (
-              <div
-                key={conv.id}
-                className={`group flex items-center gap-1 rounded-lg px-2 py-1.5 transition-colors ${
-                  active
-                    ? 'bg-white dark:bg-slate-800/90 text-slate-950 dark:text-white shadow-xs'
-                    : 'text-slate-700 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-800/50'
-                }`}
-              >
-                {isEditing ? (
-                  <div className="flex-1 flex items-center gap-1">
-                    <input
-                      autoFocus
-                      type="text"
-                      value={editTitle}
-                      onChange={(e) => setEditTitle(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') commitRename(conv.id);
-                        if (e.key === 'Escape') setEditingId(null);
-                      }}
-                      aria-label="Rename conversation title"
-                      className="flex-1 min-w-0 px-1.5 py-0.5 text-xs bg-slate-50 dark:bg-slate-950 border border-blue-600 rounded focus:outline-none"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => commitRename(conv.id)}
-                      aria-label="Save conversation name"
-                      className="p-1 text-emerald-700 dark:text-emerald-400"
-                    >
-                      <Check className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        onSelectConversation(conv.id);
-                        onSelectView('chat');
-                        onCloseMobile();
-                      }}
-                      className="flex-1 min-w-0 text-left"
-                    >
-                      <div className="text-[12.5px] font-medium truncate">{conv.title}</div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate tabular-nums">
-                        {formatRelativeTime(conv.updatedAt)} · {conv.messageCount} msgs
-                      </div>
-                    </button>
-                    {confirmDeleteId === conv.id ? (
-                      <div className="flex items-center gap-1 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setConfirmDeleteId(null);
-                            onDeleteConversation(conv.id);
+                return (
+                  <div
+                    key={conv.id}
+                    className={`group flex items-center gap-1 rounded-lg px-2 py-1.5 transition-colors ${
+                      active
+                        ? 'bg-white dark:bg-slate-800/90 text-slate-950 dark:text-white shadow-xs'
+                        : 'text-slate-700 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-800/50'
+                    }`}
+                  >
+                    {isEditing ? (
+                      <div className="flex-1 flex items-center gap-1">
+                        <input
+                          autoFocus
+                          type="text"
+                          value={editTitle}
+                          onChange={(e) => setEditTitle(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') commitRename(conv.id);
+                            if (e.key === 'Escape') setEditingId(null);
                           }}
-                          aria-label={`Confirm delete ${conv.title}`}
-                          className="px-1.5 py-0.5 rounded bg-red-600 hover:bg-red-700 text-white text-[10px] font-semibold"
-                        >
-                          Delete
-                        </button>
+                          aria-label="Rename conversation title"
+                          className="flex-1 min-w-0 px-1.5 py-0.5 text-xs bg-slate-50 dark:bg-slate-950 border border-blue-600 rounded focus:outline-none"
+                        />
                         <button
                           type="button"
-                          onClick={() => setConfirmDeleteId(null)}
-                          aria-label="Cancel delete"
-                          className="p-0.5 rounded text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                          onClick={() => commitRename(conv.id)}
+                          aria-label="Save conversation name"
+                          className="p-1 text-emerald-700 dark:text-emerald-400"
                         >
-                          <X className="w-3 h-3" />
+                          <Check className="w-3.5 h-3.5" />
                         </button>
                       </div>
                     ) : (
-                      <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity shrink-0">
+                      <>
                         <button
                           type="button"
                           onClick={() => {
-                            setEditingId(conv.id);
-                            setEditTitle(conv.title);
-                            setConfirmDeleteId(null);
+                            onSelectConversation(conv.id);
+                            onSelectView('chat');
+                            onCloseMobile();
                           }}
-                          aria-label={`Rename conversation ${conv.title}`}
-                          className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                          className="flex-1 min-w-0 text-left"
                         >
-                          <Pencil className="w-3 h-3" />
+                          <div className="flex items-center gap-1 min-w-0">
+                            {conv.pinned && <Pin className="w-3 h-3 text-blue-600 dark:text-blue-400 shrink-0" />}
+                            <div className="text-[12.5px] font-medium truncate">{conv.title}</div>
+                          </div>
+                          {conv.matchSnippet ? (
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                              {conv.matchSnippet}
+                            </div>
+                          ) : (
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate tabular-nums">
+                              {formatRelativeTime(conv.updatedAt)} · {conv.messageCount} msgs
+                            </div>
+                          )}
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteId(conv.id)}
-                          aria-label={`Delete conversation ${conv.title}`}
-                          className="p-1 rounded text-slate-400 hover:text-red-600 dark:hover:text-red-400"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                        </button>
-                      </div>
+                        {confirmDeleteId === conv.id ? (
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setConfirmDeleteId(null);
+                                onDeleteConversation(conv.id);
+                              }}
+                              aria-label={`Confirm delete ${conv.title}`}
+                              className="px-1.5 py-0.5 rounded bg-red-600 hover:bg-red-700 text-white text-[10px] font-semibold"
+                            >
+                              Delete
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(null)}
+                              aria-label="Cancel delete"
+                              className="p-0.5 rounded text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity shrink-0">
+                            {onTogglePinConversation && (
+                              <button
+                                type="button"
+                                onClick={() => onTogglePinConversation(conv.id, !conv.pinned)}
+                                aria-label={conv.pinned ? `Unpin ${conv.title}` : `Pin ${conv.title}`}
+                                title={conv.pinned ? 'Unpin' : 'Pin to top'}
+                                className="p-1 rounded text-slate-400 hover:text-blue-700 dark:hover:text-blue-400"
+                              >
+                                {conv.pinned ? <PinOff className="w-3 h-3" /> : <Pin className="w-3 h-3" />}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingId(conv.id);
+                                setEditTitle(conv.title);
+                                setConfirmDeleteId(null);
+                              }}
+                              aria-label={`Rename conversation ${conv.title}`}
+                              className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                            >
+                              <Pencil className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(conv.id)}
+                              aria-label={`Delete conversation ${conv.title}`}
+                              className="p-1 rounded text-slate-400 hover:text-red-600 dark:hover:text-red-400"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </div>
+                        )}
+                      </>
                     )}
-                  </>
-                )}
-              </div>
-            );
-          })
+                  </div>
+                );
+              })}
+            </div>
+          ))
         )}
       </div>
 
@@ -312,7 +386,7 @@ export function Sidebar({
 
   return (
     <>
-      <div className="hidden lg:block h-full shrink-0">{renderSidebarBody(!open)}</div>
+      {!collapsed && <div className="hidden lg:block h-full shrink-0">{renderSidebarBody(!open)}</div>}
       {open && (
         <div className="lg:hidden fixed inset-0 z-40 flex">
           <div className="fixed inset-0 bg-slate-950/40" onClick={onCloseMobile} aria-hidden="true" />

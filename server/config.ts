@@ -39,7 +39,10 @@ export function loadConfig(): ServerConfig {
     maxRequestBodyBytes: 8 * 1024 * 1024,
     maxConcurrentPerUser: 3,
     enablePythonTool: (process.env.ENABLE_PYTHON_TOOL || 'true').toLowerCase() !== 'false',
-    requestTimeoutMs: 120_000,
+    requestTimeoutMs: Math.max(
+      30_000,
+      Math.min(600_000, Number(process.env.REQUEST_TIMEOUT_MS || 240_000) || 240_000)
+    ),
     appUrl: (process.env.APP_URL || '').trim(),
   };
 }

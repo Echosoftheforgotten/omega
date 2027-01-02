@@ -3,7 +3,12 @@ import assert from 'node:assert/strict';
 import { hashPassword, parseCookies, verifyPassword } from '../server/auth';
 import { initDb, newId } from '../server/db';
 import { checkAuthRateLimit } from '../server/routes/authRoutes';
-import { buildContextWindow, analyzeRoutingIntent } from '../server/inference/context';
+import {
+  buildContextWindow,
+  buildHistoryFromDbRows,
+  analyzeRoutingIntent,
+  resolveRequestTimeoutMs,
+} from '../server/inference/context';
 import { detectSensitiveMemoryContent } from '../server/memory/service';
 import { ProviderError } from '../server/providers/base';
 import {
@@ -24,8 +29,12 @@ import {
   extractCitationsFromToolOutput,
   extractLocationFromWeatherQuery,
   formatWeatherCode,
+  getSearchProvidersStatus,
+  interleaveProviderResults,
   parseArxivAtomXml,
+  parseCryptoIds,
   parseCurrencyQuery,
+  parseRssXml,
   relaxWikipediaQuery,
   sanitizeExternalUrl,
   stripHtmlAndEntities,
@@ -42,7 +51,20 @@ import {
   isValidPreviewMessage,
   parseJsonPreview,
 } from '../src/utils/codePreview';
-import { filterSlashCommands, sanitizeStoredSettings } from '../src/utils/quickCommands';
+import {
+  buildAskFromResearchPrompt,
+  extractMemorySuggestion,
+  groupConversationsByDate,
+  suggestFollowUps,
+} from '../src/utils/chatHelpers';
+import {
+  buildChartSeries,
+  extractChartableColumns,
+  formatCompactNumber,
+  parseCsvTableClient,
+} from '../src/utils/chartHelpers';
+import { stripMarkdownForSpeech } from '../src/utils/speech';
+import { EFFORT_LEVEL_OPTIONS, filterSlashCommands, sanitizeStoredSettings } from '../src/utils/quickCommands';
 import { describeToolExecution, summarizeTurnToolVerification } from '../src/utils/toolVerification';
 
 test('password hashing uses salted scrypt and constant-time verify', () => {
@@ -547,6 +569,326 @@ test('audit fixes: Python runtime resolution, exact batch decimal math, script i
   assert.equal(batchSummary.combinedCalcs, 2);
   assert.ok(batchSummary.summaryLine.includes('2/3 succeeded'));
   assert.ok(batchSummary.summaryLine.includes('6 individual + 2 combined verified'));
+});
+
+test('effort level persistence includes minimal and keyless-only research providers work with zero API keys', () => {
+  assert.deepEqual(
+    EFFORT_LEVEL_OPTIONS.map((o) => o.value),
+    ['minimal', 'low', 'medium', 'high']
+  );
+
+  const defaults = {
+    modelId: 'auto',
+    thinkingLevel: 'high' as const,
+    temperature: 0.7,
+    topP: 0.95,
+    maxOutputTokens: 16384,
+    seed: '',
+    systemPrompt: '',
+    enableRag: true,
+    enableMemory: true,
+    enableSearchGrounding: false,
+    enabledTools: ['calculator', 'public_research', 'fetch_url'],
+  };
+
+  for (const lvl of ['minimal', 'low', 'medium', 'high'] as const) {
+    const saved = sanitizeStoredSettings({ thinkingLevel: lvl }, defaults);
+    assert.equal(saved.thinkingLevel, lvl);
+  }
+
+  const providers = getSearchProvidersStatus();
+  assert.ok(providers.length >= 10);
+  for (const p of providers) {
+    assert.equal(p.kind, 'keyless');
+    assert.equal(p.configured, true);
+    assert.equal('envVar' in p, false);
+  }
+});
+
+test('parseRssXml, interleaveProviderResults, crypto parsing, and expanded keyless routing', () => {
+  // Expanded routing categories
+  assert.deepEqual(classifyResearchSource('Books about quantum computing on Open Library'), ['books', 'web']);
+  assert.deepEqual(classifyResearchSource('Upcoming SpaceX rocket launches'), ['space']);
+  assert.deepEqual(classifyResearchSource('Coordinates of Mount Fuji'), ['geography', 'web']);
+  assert.deepEqual(classifyResearchSource('Taxonomy of species Panthera tigris'), ['biology', 'web']);
+  assert.deepEqual(classifyResearchSource('openFDA label for ibuprofen'), ['biomed', 'papers']);
+  assert.deepEqual(classifyResearchSource('MDN docs for CSS grid'), ['code', 'web']);
+  assert.deepEqual(classifyResearchSource('Bitcoin price in USD'), ['finance']);
+  assert.deepEqual(classifyResearchSource('Latest BBC world news'), ['news']);
+  assert.deepEqual(classifyResearchSource('Air quality AQI in London'), ['weather']);
+
+  // Crypto symbol disambiguation
+  assert.deepEqual(
+    parseCryptoIds('What is the price of bitcoin and solana?').map((c) => c.symbol),
+    ['BTC', 'SOL']
+  );
+  assert.deepEqual(parseCryptoIds('how to create an html link'), []);
+
+  // RSS XML parsing with CDATA, HTML stripping, unsafe URL blocking, and keyword scoring
+  const rss = `
+    <rss version="2.0"><channel>
+      <item>
+        <title><![CDATA[Climate summit reaches new accord]]></title>
+        <link>https://feeds.example.com/climate</link>
+        <description><![CDATA[<p>World leaders signed &amp; ratified the plan.</p>]]></description>
+        <pubDate>Thu, 31 Dec 2026 18:00:00 GMT</pubDate>
+      </item>
+      <item>
+        <title>Bad link story</title>
+        <link>javascript:alert(1)</link>
+        <description>Should be dropped.</description>
+      </item>
+      <item>
+        <title>Deep space telescope captures exoplanet</title>
+        <link>https://feeds.example.com/telescope</link>
+        <description>New atmospheric spectrum detected.</description>
+        <pubDate>Fri, 01 Jan 2027 06:00:00 GMT</pubDate>
+      </item>
+    </channel></rss>`;
+  const filtered = parseRssXml(rss, 'BBC World News', 'exoplanet telescope', 3);
+  assert.equal(filtered.length, 1);
+  assert.equal(filtered[0].title, 'Deep space telescope captures exoplanet');
+  assert.equal(filtered[0].publishedAt, '2027-01-01');
+
+  const broad = parseRssXml(rss, 'BBC World News', 'latest world news', 5);
+  assert.equal(broad.length, 2);
+  assert.equal(broad[0].snippet, 'World leaders signed & ratified the plan.');
+
+  // Round-robin interleaving prevents one verbose provider from crowding out others and deduplicates URLs
+  const merged = interleaveProviderResults(
+    [
+      {
+        items: [
+          { title: 'A1', url: 'https://a.example/1', snippet: 'a1', source: 'A' },
+          { title: 'A2', url: 'https://a.example/2', snippet: 'a2', source: 'A' },
+        ],
+      },
+      {
+        items: [
+          { title: 'B1', url: 'https://b.example/1', snippet: 'b1', source: 'B' },
+          { title: 'Dup', url: 'https://a.example/1', snippet: 'dup', source: 'B' },
+        ],
+      },
+      {
+        items: [
+          { title: 'C1', url: 'https://c.example/1', snippet: 'c1', source: 'C' },
+        ],
+      },
+    ],
+    6
+  );
+  assert.deepEqual(
+    merged.map((m) => m.title),
+    ['A1', 'B1', 'C1', 'A2']
+  );
+});
+
+test('chatHelpers: date grouping, follow-up suggestions, memory extraction, and research prompt', () => {
+  const now = new Date(2027, 0, 15, 14, 0, 0).getTime(); // Jan 15, 2027 2:00 PM local
+  const makeConv = (id: string, updatedAt: string) => ({
+    id,
+    title: `Chat ${id}`,
+    modelId: 'auto',
+    messageCount: 2,
+    createdAt: updatedAt,
+    updatedAt,
+  });
+
+  const groups = groupConversationsByDate(
+    [
+      makeConv('today1', new Date(2027, 0, 15, 9, 30).toISOString()),
+      makeConv('yest1', new Date(2027, 0, 14, 22, 0).toISOString()),
+      makeConv('week1', new Date(2027, 0, 10, 12, 0).toISOString()),
+      makeConv('old1', new Date(2026, 11, 20, 8, 0).toISOString()),
+      makeConv('bad1', 'not-a-date'),
+    ],
+    now
+  );
+  assert.deepEqual(
+    groups.map((g) => [g.label, g.items.map((i) => i.id)]),
+    [
+      ['Today', ['today1']],
+      ['Yesterday', ['yest1']],
+      ['Previous 7 days', ['week1']],
+      ['Older', ['old1', 'bad1']],
+    ]
+  );
+
+  // Empty groups omitted
+  const onlyToday = groupConversationsByDate([makeConv('t', new Date(2027, 0, 15, 10, 0).toISOString())], now);
+  assert.equal(onlyToday.length, 1);
+  assert.equal(onlyToday[0].label, 'Today');
+
+  // HTML code block suggestion
+  const htmlFollowUps = suggestFollowUps({
+    content: '```html\n<div>Hello</div>\n```',
+    hasCitations: false,
+    hasTools: false,
+  });
+  assert.equal(htmlFollowUps[0].label, 'Make it responsive');
+  assert.ok(htmlFollowUps.length <= 3);
+
+  // Python code block suggestion
+  const pyFollowUps = suggestFollowUps({
+    content: '```python\ndef add(a, b): return a + b\n```',
+    hasCitations: false,
+    hasTools: false,
+  });
+  assert.equal(pyFollowUps[0].label, 'Add edge-case tests');
+
+  // Cited answer suggestion
+  const citedFollowUps = suggestFollowUps({
+    content: 'Summary of findings from multiple sources.',
+    hasCitations: true,
+    hasTools: true,
+  });
+  assert.ok(citedFollowUps.some((s) => s.label === 'Compare key sources'));
+
+  // Math without tools + long text capped at 3 unique items
+  const mathLongFollowUps = suggestFollowUps({
+    content: 'We compute $1.25 + 2.75$ and check the latest 2027 paper. ' + 'Detailed reasoning. '.repeat(40),
+    hasCitations: false,
+    hasTools: false,
+  });
+  assert.equal(mathLongFollowUps.length, 3);
+  assert.equal(new Set(mathLongFollowUps.map((s) => s.label)).size, 3);
+  assert.ok(mathLongFollowUps.some((s) => s.label === 'Check live sources'));
+  assert.ok(mathLongFollowUps.some((s) => s.label === 'Verify math with calculator'));
+
+  // Empty content returns none
+  assert.deepEqual(suggestFollowUps({ content: '   ', hasCitations: false, hasTools: false }), []);
+
+  // Memory suggestion strips markdown fences/links/symbols and cuts cleanly on sentence boundary
+  const cleaned = extractMemorySuggestion(
+    '### Key Note\nPrefer **TypeScript** with [strict mode](https://example.com) for API routes. ```ts\nconst x = 1;\n``` Keep responses concise and direct. ' +
+      'Extra context that goes past the limit. '.repeat(10)
+  );
+  assert.equal(cleaned.includes('```'), false);
+  assert.equal(cleaned.includes('https://'), false);
+  assert.equal(cleaned.includes('**'), false);
+  assert.ok(cleaned.startsWith('Key Note Prefer TypeScript with strict mode for API routes.'));
+  assert.ok(cleaned.length <= 220);
+
+  // Research-to-chat prompt formatting
+  const prompt = buildAskFromResearchPrompt({
+    title: 'Mars Rover Discovery',
+    url: 'https://example.org/mars',
+    snippet: 'New mineral veins detected.',
+    source: 'Spaceflight News',
+    publishedAt: '2027-01-01',
+  });
+  assert.ok(prompt.includes('Title: Mars Rover Discovery'));
+  assert.ok(prompt.includes('Source: Spaceflight News (2027-01-01)'));
+  assert.ok(prompt.includes('URL: https://example.org/mars'));
+  assert.ok(prompt.includes('Excerpt: New mineral veins detected.'));
+  assert.ok(prompt.includes('fetch_url'));
+});
+
+test('chartHelpers, speech markdown stripping, and pinned conversation grouping', () => {
+  // Pinned conversations always group first regardless of age
+  const now = new Date(2027, 0, 15, 14, 0, 0).getTime();
+  const grouped = groupConversationsByDate(
+    [
+      {
+        id: 'old-pin',
+        title: 'Pinned Old',
+        modelId: 'auto',
+        messageCount: 5,
+        pinned: true,
+        createdAt: '2026-01-01T00:00:00Z',
+        updatedAt: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: 'today-unpin',
+        title: 'Today Chat',
+        modelId: 'auto',
+        messageCount: 2,
+        pinned: false,
+        createdAt: new Date(2027, 0, 15, 11, 0).toISOString(),
+        updatedAt: new Date(2027, 0, 15, 11, 0).toISOString(),
+      },
+    ],
+    now
+  );
+  assert.deepEqual(
+    grouped.map((g) => [g.label, g.items.map((i) => i.id)]),
+    [
+      ['Pinned', ['old-pin']],
+      ['Today', ['today-unpin']],
+    ]
+  );
+
+  // CSV parsing & chart series extraction
+  const csv = 'Quarter,Revenue,Growth\nQ1,"$1,200",10%\nQ2,"$1,800",20%\nQ3,"$2,400",30%';
+  const table = parseCsvTableClient(csv);
+  assert.deepEqual(table.headers, ['Quarter', 'Revenue', 'Growth']);
+  assert.equal(table.rows.length, 3);
+  const cols = extractChartableColumns(table);
+  assert.deepEqual(cols.labelColumns, ['Quarter']);
+  assert.deepEqual(cols.numericColumns, ['Revenue', 'Growth']);
+  const series = buildChartSeries(table, 'Quarter', 'Revenue');
+  assert.ok(series);
+  assert.equal(series.min, 1200);
+  assert.equal(series.max, 2400);
+  assert.equal(series.sum, 5400);
+  assert.equal(series.mean, 1800);
+  assert.equal(formatCompactNumber(1500000), '1.5M');
+  assert.equal(formatCompactNumber(42000), '42K');
+  assert.equal(formatCompactNumber(12.345), '12.35');
+
+  // Empty/invalid CSV returns empty headers safely
+  assert.deepEqual(parseCsvTableClient('only-header'), { headers: [], rows: [] });
+
+  // Speech sanitizer strips markdown syntax, code blocks, and math
+  const spoken = stripMarkdownForSpeech(
+    '## Summary\nCheck **this** [link](https://example.com) and `code`.\n```js\nconsole.log(1);\n```\n$x^2$'
+  );
+  assert.equal(spoken.includes('##'), false);
+  assert.equal(spoken.includes('https://'), false);
+  assert.equal(spoken.includes('console.log'), false);
+  assert.ok(spoken.includes('Summary'));
+  assert.ok(spoken.includes('link'));
+  assert.ok(spoken.includes('Code block omitted.'));
+});
+
+test('adaptive reasoning timeouts and interrupted-turn history preservation', () => {
+  // Adaptive timeout scales up for high/medium reasoning effort and stays bounded
+  assert.equal(resolveRequestTimeoutMs(120_000, 'high'), 360_000);
+  assert.equal(resolveRequestTimeoutMs(120_000, 'medium'), 240_000);
+  assert.equal(resolveRequestTimeoutMs(120_000, 'low'), 120_000);
+  assert.equal(resolveRequestTimeoutMs(120_000, 'minimal'), 120_000);
+  assert.equal(resolveRequestTimeoutMs(999_999, 'high'), 600_000);
+  assert.equal(resolveRequestTimeoutMs(5_000, 'low'), 30_000);
+  assert.equal(resolveRequestTimeoutMs(480_000, 'medium'), 480_000);
+
+  // Interrupted assistant turns preserve context so "continue" never sees missing prior turns
+  const turns = buildHistoryFromDbRows([
+    { role: 'user', content: 'Prove or explain P vs NP', status: 'completed' },
+    {
+      role: 'assistant',
+      content: '',
+      status: 'cancelled',
+      thought_summary: 'Examined formal definitions and relativization barrier.',
+      tool_executions_json: JSON.stringify([{ toolName: 'public_research' }, { toolName: 'public_research' }]),
+    },
+    { role: 'user', content: 'CONTINUE FROM EXACTLY WHERE YOU LEFT OFF', status: 'completed' },
+    { role: 'assistant', content: 'Part 1: Formal Definitions', status: 'error' },
+    { role: 'assistant', content: '', status: 'error', thought_summary: null, tool_executions_json: null },
+  ]);
+
+  assert.equal(turns.length, 4);
+  assert.equal(turns[0].role, 'user');
+  assert.equal(turns[0].content, 'Prove or explain P vs NP');
+  assert.equal(turns[1].role, 'assistant');
+  assert.ok(turns[1].content.includes('interrupted (cancelled)'));
+  assert.ok(turns[1].content.includes('Tools already executed: public_research.'));
+  assert.ok(turns[1].content.includes('relativization barrier'));
+  assert.ok(turns[1].content.includes('without claiming no prior turn exists'));
+  assert.equal(turns[2].role, 'user');
+  assert.equal(turns[2].content, 'CONTINUE FROM EXACTLY WHERE YOU LEFT OFF');
+  assert.equal(turns[3].role, 'assistant');
+  assert.ok(turns[3].content.startsWith('Part 1: Formal Definitions'));
+  assert.ok(turns[3].content.includes('interrupted (error)'));
 });
 
 

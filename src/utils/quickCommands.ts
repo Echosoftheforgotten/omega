@@ -16,27 +16,33 @@ export const SLASH_COMMANDS: SlashCommand[] = [
   },
   {
     command: '/news',
-    label: 'Tech & world news',
-    description: 'Check Hacker News (Algolia) + Wikipedia context',
+    label: 'World & tech news',
+    description: 'BBC World, NPR, Guardian RSS, Wikinews & HN',
     template: 'Use public_research with source="news" to check recent stories about ',
   },
   {
     command: '/papers',
     label: 'Research papers',
-    description: 'Search Europe PMC, arXiv & Crossref',
+    description: 'Search Europe PMC, arXiv, Crossref & OpenAlex',
     template: 'Use public_research with source="papers" to find peer-reviewed or preprint papers on ',
   },
   {
     command: '/weather',
-    label: 'Live weather',
-    description: 'Current forecast from Open-Meteo',
-    template: 'Use public_research with source="weather" to check the current weather and 3-day forecast in ',
+    label: 'Live weather & AQI',
+    description: 'Forecast, US AQI, PM2.5 & UV from Open-Meteo',
+    template: 'Use public_research with source="weather" to check the current weather, air quality, and 3-day forecast in ',
   },
   {
     command: '/fx',
     label: 'Currency rate',
     description: 'ECB reference exchange rates via Frankfurter',
     template: 'Use public_research with source="finance" to convert ',
+  },
+  {
+    command: '/crypto',
+    label: 'Crypto prices',
+    description: 'Live spot prices from CoinGecko',
+    template: 'Use public_research with source="finance" to check the live price of ',
   },
   {
     command: '/quakes',
@@ -46,9 +52,33 @@ export const SLASH_COMMANDS: SlashCommand[] = [
   },
   {
     command: '/code',
-    label: 'Packages & repos',
-    description: 'Search GitHub, Stack Overflow, npm & PyPI',
+    label: 'Docs, packages & repos',
+    description: 'GitHub, Stack Overflow, MDN, npm, PyPI & Crates.io',
     template: 'Use public_research with source="code" to look up ',
+  },
+  {
+    command: '/books',
+    label: 'Books & authors',
+    description: 'Search Open Library catalog & editions',
+    template: 'Use public_research with source="books" to look up books about ',
+  },
+  {
+    command: '/space',
+    label: 'Space & launches',
+    description: 'Spaceflight News, NASA Library & upcoming launches',
+    template: 'Use public_research with source="space" to look up ',
+  },
+  {
+    command: '/places',
+    label: 'Places & population',
+    description: 'OpenStreetMap Nominatim & World Bank data',
+    template: 'Use public_research with source="geography" to look up ',
+  },
+  {
+    command: '/drugs',
+    label: 'Trials & drug labels',
+    description: 'PubMed, ClinicalTrials.gov & openFDA',
+    template: 'Use public_research with source="biomed" to look up clinical trials or FDA label info for ',
   },
   {
     command: '/calc',
@@ -81,7 +111,41 @@ export function filterSlashCommands(draft: string): SlashCommand[] {
   );
 }
 
-const VALID_THINKING_LEVELS = new Set<GenerationSettings['thinkingLevel']>(['low', 'medium', 'high']);
+export interface EffortLevelOption {
+  value: GenerationSettings['thinkingLevel'];
+  label: string;
+  shortLabel: string;
+  description: string;
+}
+
+export const EFFORT_LEVEL_OPTIONS: EffortLevelOption[] = [
+  {
+    value: 'minimal',
+    label: 'Minimal (Fastest)',
+    shortLabel: 'Minimal',
+    description: 'Fastest replies with minimal internal reasoning.',
+  },
+  {
+    value: 'low',
+    label: 'Low (Light)',
+    shortLabel: 'Low',
+    description: 'Quick light reasoning for straightforward tasks.',
+  },
+  {
+    value: 'medium',
+    label: 'Medium (Balanced)',
+    shortLabel: 'Medium',
+    description: 'Balanced speed and analytical depth.',
+  },
+  {
+    value: 'high',
+    label: 'High (Deep)',
+    shortLabel: 'High',
+    description: 'Deep step-by-step reasoning for hard math, code, and audits.',
+  },
+];
+
+const VALID_THINKING_LEVELS = new Set<GenerationSettings['thinkingLevel']>(['minimal', 'low', 'medium', 'high']);
 
 export function sanitizeStoredSettings(raw: unknown, defaults: GenerationSettings): GenerationSettings {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return defaults;
@@ -112,6 +176,8 @@ export function sanitizeStoredSettings(raw: unknown, defaults: GenerationSetting
   const enableMemory = typeof src.enableMemory === 'boolean' ? src.enableMemory : defaults.enableMemory;
   const enableSearchGrounding =
     typeof src.enableSearchGrounding === 'boolean' ? src.enableSearchGrounding : defaults.enableSearchGrounding;
+  const strictEvidenceMode =
+    typeof src.strictEvidenceMode === 'boolean' ? src.strictEvidenceMode : Boolean(defaults.strictEvidenceMode);
 
   let enabledTools = defaults.enabledTools;
   if (Array.isArray(src.enabledTools)) {
@@ -132,6 +198,7 @@ export function sanitizeStoredSettings(raw: unknown, defaults: GenerationSetting
     enableRag,
     enableMemory,
     enableSearchGrounding,
+    strictEvidenceMode,
     enabledTools,
   };
 }

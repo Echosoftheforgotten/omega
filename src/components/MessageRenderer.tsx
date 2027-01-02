@@ -1,10 +1,11 @@
-import { memo, useMemo, useState, type ReactNode } from 'react';
+import { createContext, memo, useContext, useMemo, useState, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import rehypeHighlight from 'rehype-highlight';
-import { Check, Code2, Copy, Download, Maximize2, Play } from 'lucide-react';
+import { Check, Code2, Copy, Download, Maximize2, PanelRightOpen, Play } from 'lucide-react';
+import type { DockedPreviewArtifact } from '../types';
 import {
   buildCombinedHtmlDoc,
   detectPreviewMode,
@@ -14,9 +15,13 @@ import {
 } from '../utils/codePreview';
 import { isSafeHref } from '../utils/format';
 import { CodePreviewFrame, CodePreviewModal } from './CodePreviewPanel';
+import { DataChart } from './DataChart';
+
+const DockPreviewContext = createContext<((artifact: DockedPreviewArtifact) => void) | null>(null);
 
 interface MessageRendererProps {
   content: string;
+  onDockPreview?: (artifact: DockedPreviewArtifact) => void;
 }
 
 function extractNodeText(node: ReactNode): string {
@@ -66,6 +71,7 @@ function JsonPreviewBlock({ raw }: { raw: string }) {
 }
 
 function CodeBlockWrapper({ children }: { children?: ReactNode }) {
+  const onDock = useContext(DockPreviewContext);
   const [copied, setCopied] = useState(false);
   const [viewMode, setViewMode] = useState<'code' | 'preview'>('code');
   const [modalOpen, setModalOpen] = useState(false);
@@ -76,11 +82,42 @@ function CodeBlockWrapper({ children }: { children?: ReactNode }) {
       ? String((codeChild as { props?: { className?: string } }).props?.className || '')
       : '';
   const langMatch = className.match(/language-([\w+-]+)/);
-  const language = langMatch ? langMatch[1] : 'text';
+  const language = langMatch ? langMatch[1].toLowerCase() : 'text';
   const rawText = extractNodeText(children).replace(/\n$/, '');
   const previewMode = useMemo(() => detectPreviewMode(language, rawText), [language, rawText]);
   const structuredMode = useMemo(() => detectStructuredPreviewMode(language), [language]);
-  const canPreview = Boolean(previewMode || structuredMode);
+  const isCsv = language === 'csv' && rawText.includes(',') && rawText.trim().split('\n').length >= 2;
+  const canPreview = Boolean(previewMode || structuredMode || isCsv);
+
+  const handleDock = () => {
+    if (!onDock) return;
+    if (previewMode) {
+      onDock({
+        id: `${language}-${rawText.length}-${rawText.slice(0, 24)}`,
+        title: `${language.toUpperCase()} preview`,
+        code: rawText,
+        language,
+        kind: 'sandbox',
+        sandboxMode: previewMode,
+      });
+    } else if (isCsv) {
+      onDock({
+        id: `csv-${rawText.length}-${rawText.slice(0, 24)}`,
+        title: 'CSV chart',
+        code: rawText,
+        language: 'csv',
+        kind: 'csv',
+      });
+    } else if (structuredMode === 'json' || structuredMode === 'markdown') {
+      onDock({
+        id: `${structuredMode}-${rawText.length}-${rawText.slice(0, 24)}`,
+        title: structuredMode === 'json' ? 'JSON inspector' : 'Markdown preview',
+        code: rawText,
+        language,
+        kind: structuredMode,
+      });
+    }
+  };
 
   const handleCopy = async () => {
     try {
@@ -124,6 +161,18 @@ function CodeBlockWrapper({ children }: { children?: ReactNode }) {
         </div>
 
         <div className="flex items-center gap-2.5">
+          {canPreview && onDock && (
+            <button
+              type="button"
+              onClick={handleDock}
+              aria-label={`Dock ${language} side-by-side`}
+              title="Open side-by-side workspace"
+              className="flex items-center gap-1 text-slate-300 hover:text-white transition-colors"
+            >
+              <PanelRightOpen className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Dock</span>
+            </button>
+          )}
           {previewMode && (
             <button
               type="button"
@@ -160,6 +209,10 @@ function CodeBlockWrapper({ children }: { children?: ReactNode }) {
 
       {viewMode === 'preview' && previewMode ? (
         <CodePreviewFrame code={rawText} mode={previewMode} language={language} />
+      ) : viewMode === 'preview' && isCsv ? (
+        <div className="p-3 bg-white dark:bg-[#0D111A]">
+          <DataChart csv={rawText} compact />
+        </div>
       ) : viewMode === 'preview' && structuredMode === 'json' ? (
         <JsonPreviewBlock raw={rawText} />
       ) : viewMode === 'preview' && structuredMode === 'markdown' ? (
@@ -211,44 +264,67 @@ const SAFE_MD_COMPONENTS = {
   table: MARKDOWN_COMPONENTS.table,
 };
 
-export const MessageRenderer = memo(function MessageRenderer({ content }: MessageRendererProps) {
+export const MessageRenderer = memo(function MessageRenderer({ content, onDockPreview }: MessageRendererProps) {
   const [combinedOpen, setCombinedOpen] = useState(false);
   const combinedDoc = useMemo(() => buildCombinedHtmlDoc(content), [content]);
 
   return (
-    <div className="omega-prose text-slate-800 dark:text-slate-100">
-      <ReactMarkdown
-        skipHtml={true}
-        remarkPlugins={MARKDOWN_REMARK_PLUGINS}
-        rehypePlugins={MARKDOWN_REHYPE_PLUGINS}
-        components={MARKDOWN_COMPONENTS}
-      >
-        {content}
-      </ReactMarkdown>
+    <DockPreviewContext.Provider value={onDockPreview ?? null}>
+      <div className="omega-prose text-slate-800 dark:text-slate-100">
+        <ReactMarkdown
+          skipHtml={true}
+          remarkPlugins={MARKDOWN_REMARK_PLUGINS}
+          rehypePlugins={MARKDOWN_REHYPE_PLUGINS}
+          components={MARKDOWN_COMPONENTS}
+        >
+          {content}
+        </ReactMarkdown>
 
-      {combinedDoc && (
-        <div className="mt-3 pt-2.5 border-t border-slate-200/80 dark:border-slate-800/80 flex items-center justify-between gap-2 text-xs">
-          <span className="text-slate-500 dark:text-slate-400">
-            Multiple web blocks detected (HTML + CSS/JS).
-          </span>
-          <button
-            type="button"
-            onClick={() => setCombinedOpen(true)}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#1E40AF] hover:bg-[#1D3A9E] text-white font-medium transition-colors"
-          >
-            <Play className="w-3.5 h-3.5" />
-            <span>Preview combined app</span>
-          </button>
-          <CodePreviewModal
-            open={combinedOpen}
-            onClose={() => setCombinedOpen(false)}
-            initialCode={combinedDoc}
-            language="html"
-            mode="html"
-            title="Combined HTML + CSS + JS preview"
-          />
-        </div>
-      )}
-    </div>
+        {combinedDoc && (
+          <div className="mt-3 pt-2.5 border-t border-slate-200/80 dark:border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="text-slate-500 dark:text-slate-400">
+              Multiple web blocks detected (HTML + CSS/JS).
+            </span>
+            <div className="flex items-center gap-2">
+              {onDockPreview && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onDockPreview({
+                      id: `combined-${combinedDoc.length}-${combinedDoc.slice(0, 24)}`,
+                      title: 'Combined HTML/CSS/JS app',
+                      code: combinedDoc,
+                      language: 'html',
+                      kind: 'sandbox',
+                      sandboxMode: 'html',
+                    })
+                  }
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200 font-medium transition-colors"
+                >
+                  <PanelRightOpen className="w-3.5 h-3.5" />
+                  <span>Open side-by-side</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setCombinedOpen(true)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#1E40AF] hover:bg-[#1D3A9E] text-white font-medium transition-colors"
+              >
+                <Play className="w-3.5 h-3.5" />
+                <span>Preview app</span>
+              </button>
+            </div>
+            <CodePreviewModal
+              open={combinedOpen}
+              onClose={() => setCombinedOpen(false)}
+              initialCode={combinedDoc}
+              language="html"
+              mode="html"
+              title="Combined HTML + CSS + JS preview"
+            />
+          </div>
+        )}
+      </div>
+    </DockPreviewContext.Provider>
   );
 });

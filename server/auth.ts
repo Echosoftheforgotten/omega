@@ -3,7 +3,8 @@ import type { Request, Response, NextFunction } from 'express';
 import { getDb, newId, recordAuditLog } from './db';
 
 const SESSION_COOKIE_NAME = 'omega_session';
-const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 14; // 14 days
+const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 365; // 1 year (sliding renewal until manual logout)
+const SESSION_RENEW_THRESHOLD_MS = 1000 * 60 * 60 * 24 * 180; // Renew when < 180 days remain
 
 export interface AuthUser {
   id: string;
@@ -80,12 +81,37 @@ export function createSession(userId: string): { token: string; sessionId: strin
   return { token, sessionId, expiresAt };
 }
 
+export function refreshSessionIfNeeded(
+  req: Request,
+  res: Response,
+  resolved: { sessionId: string; expiresAt: string; viaCookie: boolean }
+): void {
+  const remainingMs = Date.parse(resolved.expiresAt) - Date.now();
+  if (!Number.isFinite(remainingMs) || remainingMs > SESSION_RENEW_THRESHOLD_MS) return;
+
+  const newExpiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
+  try {
+    getDb().prepare('UPDATE sessions SET expires_at = ? WHERE id = ?').run(newExpiresAt, resolved.sessionId);
+  } catch {
+    return;
+  }
+
+  if (resolved.viaCookie) {
+    const cookies = parseCookies(req.headers.cookie);
+    const rawToken = cookies[SESSION_COOKIE_NAME];
+    if (rawToken) {
+      setSessionCookie(req, res, rawToken);
+    }
+  }
+}
+
 export function revokeSessionById(sessionId: string): void {
   getDb().prepare('DELETE FROM sessions WHERE id = ?').run(sessionId);
 }
 
 export function setSessionCookie(req: Request, res: Response, token: string): void {
   const maxAgeSec = Math.floor(SESSION_TTL_MS / 1000);
+  const expiresUtc = new Date(Date.now() + SESSION_TTL_MS).toUTCString();
   const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
   const host = String(req.headers.host || '').split(':')[0];
   const isLocalhost = host === 'localhost' || host === '127.0.0.1';
@@ -94,12 +120,12 @@ export function setSessionCookie(req: Request, res: Response, token: string): vo
   if (isHttps || isLocalhost) {
     res.setHeader(
       'Set-Cookie',
-      `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAgeSec}; HttpOnly; Secure; SameSite=None; Partitioned`
+      `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAgeSec}; Expires=${expiresUtc}; HttpOnly; Secure; SameSite=None; Partitioned`
     );
   } else {
     res.setHeader(
       'Set-Cookie',
-      `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAgeSec}; HttpOnly; SameSite=Lax`
+      `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAgeSec}; Expires=${expiresUtc}; HttpOnly; SameSite=Lax`
     );
   }
 }
@@ -109,12 +135,15 @@ export function clearSessionCookie(req: Request, res: Response): void {
   const host = String(req.headers.host || '').split(':')[0];
   const isLocalhost = host === 'localhost' || host === '127.0.0.1';
   if (isHttps || isLocalhost) {
+    res.setHeader('Set-Cookie', [
+      `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; Secure; SameSite=None; Partitioned`,
+      `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; Secure; SameSite=None`,
+    ]);
+  } else {
     res.setHeader(
       'Set-Cookie',
-      `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned`
+      `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=Lax`
     );
-  } else {
-    res.setHeader('Set-Cookie', `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax`);
   }
 }
 
@@ -135,7 +164,9 @@ function rowToUser(row: Record<string, unknown>): AuthUser {
   };
 }
 
-export function resolveRequestSession(req: Request): { user: AuthUser; sessionId: string; viaCookie: boolean } | null {
+export function resolveRequestSession(
+  req: Request
+): { user: AuthUser; sessionId: string; expiresAt: string; viaCookie: boolean } | null {
   let rawToken = '';
   let viaCookie = false;
 
@@ -166,12 +197,13 @@ export function resolveRequestSession(req: Request): { user: AuthUser; sessionId
     .get(tokenHash);
 
   if (!row) return null;
-  if (Date.parse(String(row.expires_at)) <= Date.now()) {
+  const expiresAt = String(row.expires_at);
+  if (Date.parse(expiresAt) <= Date.now()) {
     db.prepare('DELETE FROM sessions WHERE id = ?').run(String(row.session_id));
     return null;
   }
 
-  return { user: rowToUser(row), sessionId: String(row.session_id), viaCookie };
+  return { user: rowToUser(row), sessionId: String(row.session_id), expiresAt, viaCookie };
 }
 
 function passesCsrfCheck(req: Request): boolean {

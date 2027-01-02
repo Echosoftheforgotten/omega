@@ -4,6 +4,7 @@ import {
   clearSessionCookie,
   createSession,
   hashPassword,
+  refreshSessionIfNeeded,
   requireAuth,
   resolveRequestSession,
   revokeSessionById,
@@ -193,16 +194,22 @@ authRouter.post('/logout', (req, res) => {
 });
 
 authRouter.get('/session', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   const resolved = resolveRequestSession(req);
+  if (resolved) {
+    refreshSessionIfNeeded(req, res, resolved);
+  }
   res.json({ authenticated: Boolean(resolved), user: resolved?.user ?? null });
 });
 
 authRouter.get('/me', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   const resolved = resolveRequestSession(req);
   if (!resolved) {
     res.status(401).json({ error: 'Not signed in.' });
     return;
   }
+  refreshSessionIfNeeded(req, res, resolved);
   res.json({ user: resolved.user });
 });
 

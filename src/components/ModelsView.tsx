@@ -1,17 +1,24 @@
 import { useEffect, useState } from 'react';
 import { Menu, RefreshCw } from 'lucide-react';
 import { api } from '../api/client';
-import type { ModelInfo, ProviderHealth, UsageSummary } from '../types';
+import type { ModelInfo, ProviderHealth, SearchProviderInfo, UsageSummary } from '../types';
 import { formatLatency, formatNumber, formatRelativeTime } from '../utils/format';
 
 interface ModelsViewProps {
   models: ModelInfo[];
   providers: ProviderHealth[];
+  searchProviders: SearchProviderInfo[];
   onRefreshModels: () => Promise<void>;
   onOpenMobileSidebar: () => void;
 }
 
-export function ModelsView({ models, providers, onRefreshModels, onOpenMobileSidebar }: ModelsViewProps) {
+export function ModelsView({
+  models,
+  providers,
+  searchProviders,
+  onRefreshModels,
+  onOpenMobileSidebar,
+}: ModelsViewProps) {
   const [usage, setUsage] = useState<UsageSummary | null>(null);
   const [refreshing, setRefreshing] = useState(false);
 
@@ -150,6 +157,44 @@ export function ModelsView({ models, providers, onRefreshModels, onOpenMobileSid
                       <td className="py-2.5 px-4 text-right font-mono tabular-nums">
                         {p.consecutiveFailures}
                       </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          {/* Public search & research sources (100% keyless, zero extra API keys required) */}
+          <section className="space-y-3">
+            <div>
+              <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-white">
+                Public search & research sources
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Every source below is free, public, and active out of the box—no extra API keys are required.
+              </p>
+            </div>
+            <div className="bg-white dark:bg-[#111620] border border-slate-200 dark:border-slate-800 rounded-xl overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 dark:bg-slate-900/70 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400">
+                  <tr>
+                    <th className="py-2.5 px-4 font-semibold">Source</th>
+                    <th className="py-2.5 px-4 font-semibold">Status</th>
+                    <th className="py-2.5 px-4 font-semibold">Scope</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                  {searchProviders.map((sp) => (
+                    <tr key={sp.id}>
+                      <td className="py-2.5 px-4 font-medium text-slate-900 dark:text-slate-100">
+                        {sp.name}
+                      </td>
+                      <td className="py-2.5 px-4 whitespace-nowrap">
+                        <span className="text-emerald-700 dark:text-emerald-400 font-medium">
+                          Active (keyless)
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-4 text-slate-600 dark:text-slate-400">{sp.scope}</td>
                     </tr>
                   ))}
                 </tbody>

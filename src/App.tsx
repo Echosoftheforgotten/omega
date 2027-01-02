@@ -4,9 +4,13 @@ import { api, setSessionToken, streamChatRequest } from './api/client';
 import { AuthScreen } from './components/AuthScreen';
 import { BenchmarksView } from './components/BenchmarksView';
 import { ChatView } from './components/ChatView';
+import { CommandPalette } from './components/CommandPalette';
+import { DockedPreviewPane } from './components/DockedPreviewPane';
 import { KnowledgeView } from './components/KnowledgeView';
 import { MemoryView } from './components/MemoryView';
 import { ModelsView } from './components/ModelsView';
+import { PromptLibraryModal } from './components/PromptLibraryModal';
+import { ResearchView } from './components/ResearchView';
 import { SettingsModal } from './components/SettingsModal';
 import { Sidebar } from './components/Sidebar';
 import type {
@@ -14,9 +18,13 @@ import type {
   ChatMessage,
   Citation,
   ConversationSummary,
+  DockedPreviewArtifact,
   GenerationSettings,
   ModelInfo,
+  PromptCategory,
+  PromptTemplate,
   ProviderHealth,
+  SearchProviderInfo,
   ToolExecution,
   ToolMeta,
   UserProfile,
@@ -36,6 +44,7 @@ const DEFAULT_SETTINGS: GenerationSettings = {
   enableRag: true,
   enableMemory: true,
   enableSearchGrounding: false,
+  strictEvidenceMode: false,
   enabledTools: [
     'calculator',
     'datetime',
@@ -50,6 +59,19 @@ const DEFAULT_SETTINGS: GenerationSettings = {
 const LAST_CONV_STORAGE_KEY = 'omega_last_conv_id';
 const THEME_STORAGE_KEY = 'omega_theme';
 const SETTINGS_STORAGE_KEY = 'omega_settings_v2';
+const SIDEBAR_COLLAPSED_KEY = 'omega_sidebar_collapsed';
+const ACTIVE_VIEW_STORAGE_KEY = 'omega_active_view';
+const VALID_VIEWS: WorkspaceView[] = ['chat', 'research', 'memory', 'knowledge', 'models', 'benchmarks'];
+
+function loadInitialView(): WorkspaceView {
+  try {
+    const raw = localStorage.getItem(ACTIVE_VIEW_STORAGE_KEY);
+    if (raw && VALID_VIEWS.includes(raw as WorkspaceView)) return raw as WorkspaceView;
+  } catch {
+    // Ignore storage errors
+  }
+  return 'chat';
+}
 
 function loadInitialSettings(): GenerationSettings {
   try {
@@ -73,12 +95,27 @@ export default function App() {
     }
   });
 
-  const [view, setView] = useState<WorkspaceView>('chat');
+  const [view, setView] = useState<WorkspaceView>(loadInitialView);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [promptLibraryOpen, setPromptLibraryOpen] = useState(false);
+  const [prompts, setPrompts] = useState<PromptTemplate[]>([]);
+  const [promptsLoading, setPromptsLoading] = useState(false);
+  const [dockedArtifact, setDockedArtifact] = useState<DockedPreviewArtifact | null>(null);
+  const [insertedPrompt, setInsertedPrompt] = useState<{ id: number; content: string } | null>(null);
+  const [researchResetKey, setResearchResetKey] = useState(0);
 
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [providers, setProviders] = useState<ProviderHealth[]>([]);
+  const [searchProviders, setSearchProviders] = useState<SearchProviderInfo[]>([]);
   const [tools, setTools] = useState<ToolMeta[]>([]);
   const [settings, setSettings] = useState<GenerationSettings>(loadInitialSettings);
 
@@ -132,19 +169,17 @@ export default function App() {
     }
   }, [settings]);
 
-  // Global keyboard shortcuts: Ctrl/Cmd+K focuses search, Alt+N starts a new chat
+  // Global keyboard shortcuts: Ctrl/Cmd+K opens Command Palette, Alt+R Research, Alt+N new chat
   useEffect(() => {
     if (!user) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        if (window.innerWidth < 1024) {
-          setMobileSidebarOpen(true);
-        }
-        requestAnimationFrame(() => {
-          searchInputRef.current?.focus();
-          searchInputRef.current?.select();
-        });
+        setCommandPaletteOpen((open) => !open);
+      } else if (e.altKey && !e.metaKey && !e.ctrlKey && e.key.toLowerCase() === 'r') {
+        e.preventDefault();
+        setView('research');
+        setMobileSidebarOpen(false);
       } else if (e.altKey && !e.metaKey && !e.ctrlKey && e.key.toLowerCase() === 'n') {
         e.preventDefault();
         setErrorBanner(null);
@@ -164,26 +199,92 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [user]);
 
-  // Initial session check
   useEffect(() => {
+    try {
+      localStorage.setItem(SIDEBAR_COLLAPSED_KEY, sidebarCollapsed ? 'true' : 'false');
+    } catch {
+      // Ignore storage errors
+    }
+  }, [sidebarCollapsed]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(ACTIVE_VIEW_STORAGE_KEY, view);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [view]);
+
+  // Initial session check (retries once on transient network/restart errors so users stay signed in)
+  useEffect(() => {
+    let cancelled = false;
     void (async () => {
       try {
-        const res = await api.session();
-        setUser(res.authenticated ? res.user : null);
+        let res: { authenticated: boolean; user: UserProfile | null } | null = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            res = await api.session();
+            break;
+          } catch (err) {
+            const status = (err as { status?: number })?.status;
+            const isTransient = !status || status === 502 || status === 503 || status === 504;
+            if (attempt === 0 && isTransient) {
+              await new Promise((r) => setTimeout(r, 800));
+              continue;
+            }
+            throw err;
+          }
+        }
+        if (cancelled) return;
+        if (res?.authenticated && res.user) {
+          setUser(res.user);
+        } else {
+          // Server explicitly confirmed the session is absent/expired/revoked
+          setSessionToken(null);
+          setUser(null);
+        }
       } catch {
-        setUser(null);
+        if (!cancelled) {
+          setUser(null);
+        }
       } finally {
-        setAuthChecking(false);
+        if (!cancelled) {
+          setAuthChecking(false);
+        }
       }
     })();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const refreshModels = useCallback(async () => {
     const [mRes, tRes] = await Promise.all([api.models(), api.tools()]);
     setModels(mRes.models);
     setProviders(mRes.providers);
+    setSearchProviders(mRes.searchProviders ?? []);
     setTools(tRes.tools);
   }, []);
+
+  const refreshPrompts = useCallback(async () => {
+    setPromptsLoading(true);
+    try {
+      const res = await api.listPrompts();
+      setPrompts(res.prompts);
+    } catch {
+      // Ignore prompt load errors silently on boot
+    } finally {
+      setPromptsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (user) {
+      void refreshPrompts();
+    } else {
+      setPrompts([]);
+    }
+  }, [user, refreshPrompts]);
 
   const refreshConversations = useCallback(async (q?: string) => {
     const res = await api.listConversations(q);
@@ -289,18 +390,20 @@ export default function App() {
     prompt: string;
     attachments: ChatAttachmentPayload[];
     skipPersistUserMessage?: boolean;
+    overrideSettings?: Partial<GenerationSettings>;
   }) => {
     const requestId = `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
     activeReqIdRef.current = requestId;
     const controller = new AbortController();
     streamAbortRef.current = controller;
+    const effectiveSettings = opts.overrideSettings ? { ...settings, ...opts.overrideSettings } : settings;
 
     setErrorBanner(null);
     setStreaming({
       requestId,
       content: '',
       thought: '',
-      modelId: settings.modelId === 'auto' ? 'auto' : settings.modelId,
+      modelId: effectiveSettings.modelId === 'auto' ? 'auto' : effectiveSettings.modelId,
       provider: '',
       routingMode: 'auto',
       routingReason: '',
@@ -314,7 +417,7 @@ export default function App() {
       ragSources: [],
     });
 
-    const selectedMeta = models.find((m) => m.id === settings.modelId);
+    const selectedMeta = models.find((m) => m.id === effectiveSettings.modelId);
 
     try {
       await streamChatRequest(
@@ -323,7 +426,7 @@ export default function App() {
           conversationId: opts.convId,
           prompt: opts.prompt,
           attachments: opts.attachments,
-          settings,
+          settings: effectiveSettings,
           modelMeta: selectedMeta,
           skipPersistUserMessage: opts.skipPersistUserMessage,
         },
@@ -461,7 +564,7 @@ export default function App() {
     }
   };
 
-  const handleRegenerate = async (assistantMsgId: string) => {
+  const handleRegenerate = async (assistantMsgId: string, overrideSettings?: Partial<GenerationSettings>) => {
     if (!activeConversationId || streaming) return;
     const idx = messages.findIndex((m) => m.id === assistantMsgId);
     if (idx <= 0) return;
@@ -473,6 +576,9 @@ export default function App() {
       }
     }
     if (!lastUserMsg) return;
+    if (overrideSettings) {
+      setSettings((prev) => ({ ...prev, ...overrideSettings }));
+    }
     try {
       await api.deleteMessage(activeConversationId, assistantMsgId);
       setMessages((prev) => prev.filter((m) => m.id !== assistantMsgId));
@@ -481,6 +587,7 @@ export default function App() {
         prompt: lastUserMsg.content,
         attachments: [],
         skipPersistUserMessage: true,
+        overrideSettings,
       });
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Regeneration failed.');
@@ -518,6 +625,64 @@ export default function App() {
     }
   };
 
+  const handleForkFromMessage = async (msgId: string) => {
+    if (!activeConversationId || streaming) return;
+    try {
+      const forked = await api.forkConversation(activeConversationId, msgId);
+      await refreshConversations(searchQuery.trim() || undefined);
+      await loadConversation(forked.conversation.id);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to branch conversation.');
+    }
+  };
+
+  const handleSaveMemory = async (content: string) => {
+    await api.createMemory({ category: 'conversation', content, tags: ['saved-from-chat'] });
+  };
+
+  const handleAskFromResearch = (prompt: string) => {
+    setErrorBanner(null);
+    setView('chat');
+    setMobileSidebarOpen(false);
+    setActiveConversationId(null);
+    setActiveTitle('New conversation');
+    setMessages([]);
+    try {
+      localStorage.removeItem(LAST_CONV_STORAGE_KEY);
+    } catch {
+      // Ignore
+    }
+    void (async () => {
+      try {
+        const created = await api.createConversation(undefined, settings.modelId === 'auto' ? undefined : settings.modelId);
+        const convId = created.conversation.id;
+        setActiveConversationId(convId);
+        setActiveTitle(created.conversation.title);
+        const optimisticMsg: ChatMessage = {
+          id: `temp_${Date.now()}`,
+          conversationId: convId,
+          role: 'user',
+          content: prompt,
+          modelId: null,
+          provider: null,
+          thoughtSummary: null,
+          citations: [],
+          toolExecutions: [],
+          attachments: [],
+          usage: null,
+          status: 'completed',
+          errorMessage: null,
+          latencyMs: null,
+          createdAt: new Date().toISOString(),
+        };
+        setMessages([optimisticMsg]);
+        await runStreamTurn({ convId, prompt, attachments: [] });
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : 'Failed to start chat from research.');
+      }
+    })();
+  };
+
   const handleRenameConversation = async (id: string, title: string) => {
     try {
       await api.renameConversation(id, title);
@@ -526,6 +691,63 @@ export default function App() {
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Failed to rename conversation.');
     }
+  };
+
+  const handleTogglePinConversation = async (id: string, pinned: boolean) => {
+    try {
+      await api.pinConversation(id, pinned);
+      await refreshConversations(searchQuery.trim() || undefined);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to update pinned state.');
+    }
+  };
+
+  const handleCreatePrompt = async (payload: { title: string; category: PromptCategory; content: string }) => {
+    const res = await api.createPrompt(payload);
+    setPrompts((prev) => [res.prompt, ...prev]);
+  };
+
+  const handleUpdatePrompt = async (
+    id: string,
+    payload: { title: string; category: PromptCategory; content: string }
+  ) => {
+    const res = await api.updatePrompt(id, payload);
+    setPrompts((prev) => prev.map((p) => (p.id === id ? res.prompt : p)));
+  };
+
+  const handleDeletePrompt = async (id: string) => {
+    try {
+      await api.deletePrompt(id);
+      setPrompts((prev) => prev.filter((p) => p.id !== id));
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to delete prompt template.');
+    }
+  };
+
+  const handleInsertPrompt = (content: string) => {
+    setView('chat');
+    setInsertedPrompt({ id: Date.now(), content });
+  };
+
+  const handleAskResearchFromPalette = (query: string) => {
+    try {
+      const existingRaw = sessionStorage.getItem('omega_research_view_state_v1');
+      const existing = existingRaw ? (JSON.parse(existingRaw) as Record<string, unknown>) : {};
+      sessionStorage.setItem(
+        'omega_research_view_state_v1',
+        JSON.stringify({
+          query,
+          source: 'auto',
+          output: null,
+          recentSearches: Array.isArray(existing.recentSearches) ? existing.recentSearches : [],
+          savedUrls: existing.savedUrls && typeof existing.savedUrls === 'object' ? existing.savedUrls : {},
+        })
+      );
+    } catch {
+      // Ignore storage failures
+    }
+    setResearchResetKey((k) => k + 1);
+    setView('research');
   };
 
   const handleDeleteConversation = async (id: string) => {
@@ -589,6 +811,8 @@ export default function App() {
       <Sidebar
         open={mobileSidebarOpen}
         onCloseMobile={() => setMobileSidebarOpen(false)}
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
         user={user}
         view={view}
         onSelectView={setView}
@@ -599,7 +823,9 @@ export default function App() {
         onNewChat={handleNewChat}
         onSelectConversation={loadConversation}
         onRenameConversation={handleRenameConversation}
+        onTogglePinConversation={handleTogglePinConversation}
         onDeleteConversation={handleDeleteConversation}
+        onOpenCommandPalette={() => setCommandPaletteOpen(true)}
         darkMode={darkMode}
         onToggleTheme={() => setDarkMode((d) => !d)}
         onOpenSettings={() => setSettingsOpen(true)}
@@ -607,41 +833,93 @@ export default function App() {
         searchInputRef={searchInputRef}
       />
 
-      <div className="flex-1 min-w-0 h-full overflow-hidden">
-        {view === 'chat' && (
-          <ChatView
-            conversationId={activeConversationId}
-            conversationTitle={activeTitle}
-            messages={messages}
-            models={models}
-            tools={tools}
-            settings={settings}
-            onUpdateSettings={(patch) => setSettings((prev) => ({ ...prev, ...patch }))}
-            streaming={streaming}
-            errorBanner={errorBanner}
-            onDismissError={() => setErrorBanner(null)}
-            onSend={handleSend}
-            onStop={handleStop}
-            onRegenerate={handleRegenerate}
-            onEditUserMessage={handleEditUserMessage}
-            onDeleteMessage={handleDeleteMessage}
-            onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
-            onOpenSettings={() => setSettingsOpen(true)}
-            onExport={handleExport}
-          />
+      <div className="flex-1 min-w-0 h-full overflow-hidden flex">
+        <div className="flex-1 min-w-0 h-full overflow-hidden">
+          {view === 'chat' && (
+            <ChatView
+              conversationId={activeConversationId}
+              conversationTitle={activeTitle}
+              messages={messages}
+              models={models}
+              tools={tools}
+              settings={settings}
+              onUpdateSettings={(patch) => setSettings((prev) => ({ ...prev, ...patch }))}
+              streaming={streaming}
+              errorBanner={errorBanner}
+              onDismissError={() => setErrorBanner(null)}
+              onSend={handleSend}
+              onStop={handleStop}
+              onRegenerate={handleRegenerate}
+              onEditUserMessage={handleEditUserMessage}
+              onDeleteMessage={handleDeleteMessage}
+              onForkFromMessage={handleForkFromMessage}
+              onSaveMemory={handleSaveMemory}
+              onOpenResearch={() => setView('research')}
+              onOpenPromptLibrary={() => setPromptLibraryOpen(true)}
+              onDockPreview={setDockedArtifact}
+              insertedPrompt={insertedPrompt}
+              onConsumeInsertedPrompt={() => setInsertedPrompt(null)}
+              sidebarCollapsed={sidebarCollapsed}
+              onExpandSidebar={() => setSidebarCollapsed(false)}
+              onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
+              onOpenSettings={() => setSettingsOpen(true)}
+              onExport={handleExport}
+            />
+          )}
+          {view === 'research' && (
+            <ResearchView
+              key={researchResetKey}
+              onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
+              onAskInChat={handleAskFromResearch}
+            />
+          )}
+          {view === 'memory' && <MemoryView onOpenMobileSidebar={() => setMobileSidebarOpen(true)} />}
+          {view === 'knowledge' && <KnowledgeView onOpenMobileSidebar={() => setMobileSidebarOpen(true)} />}
+          {view === 'models' && (
+            <ModelsView
+              models={models}
+              providers={providers}
+              searchProviders={searchProviders}
+              onRefreshModels={refreshModels}
+              onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
+            />
+          )}
+          {view === 'benchmarks' && <BenchmarksView onOpenMobileSidebar={() => setMobileSidebarOpen(true)} />}
+        </div>
+
+        {view === 'chat' && dockedArtifact && (
+          <DockedPreviewPane artifact={dockedArtifact} onClose={() => setDockedArtifact(null)} />
         )}
-        {view === 'memory' && <MemoryView onOpenMobileSidebar={() => setMobileSidebarOpen(true)} />}
-        {view === 'knowledge' && <KnowledgeView onOpenMobileSidebar={() => setMobileSidebarOpen(true)} />}
-        {view === 'models' && (
-          <ModelsView
-            models={models}
-            providers={providers}
-            onRefreshModels={refreshModels}
-            onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
-          />
-        )}
-        {view === 'benchmarks' && <BenchmarksView onOpenMobileSidebar={() => setMobileSidebarOpen(true)} />}
       </div>
+
+      <CommandPalette
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        conversations={conversations}
+        prompts={prompts}
+        darkMode={darkMode}
+        onNewChat={handleNewChat}
+        onSelectConversation={(id) => {
+          void loadConversation(id);
+          setView('chat');
+        }}
+        onNavigate={setView}
+        onToggleDarkMode={() => setDarkMode((d) => !d)}
+        onInsertPrompt={handleInsertPrompt}
+        onOpenPromptLibrary={() => setPromptLibraryOpen(true)}
+        onAskResearch={handleAskResearchFromPalette}
+      />
+
+      <PromptLibraryModal
+        open={promptLibraryOpen}
+        onClose={() => setPromptLibraryOpen(false)}
+        prompts={prompts}
+        loading={promptsLoading}
+        onCreate={handleCreatePrompt}
+        onUpdate={handleUpdatePrompt}
+        onDelete={handleDeletePrompt}
+        onUsePrompt={handleInsertPrompt}
+      />
 
       <SettingsModal
         open={settingsOpen}

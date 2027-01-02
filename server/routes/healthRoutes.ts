@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { requireAuth } from '../auth';
 import { getDb, getSchemaVersion } from '../db';
 import { getProvidersHealth, listAllModels, resetProviderCooldown } from '../providers/registry';
+import { getSearchProvidersStatus } from '../tools/publicResearch';
 import { getPythonRuntimeStatus } from '../tools/pythonRunner';
 import { listToolsMetadata } from '../tools/registry';
 import type { ProviderId } from '../types';
@@ -34,6 +35,7 @@ healthRouter.get('/health', async (_req, res) => {
     },
     pythonSandboxEnabled: pythonRuntime.available,
     pythonRuntime,
+    searchProviders: getSearchProvidersStatus(),
     providers,
   });
 });
@@ -44,6 +46,7 @@ healthRouter.get('/models', requireAuth, async (_req, res) => {
   res.json({
     models,
     providers,
+    searchProviders: getSearchProvidersStatus(),
     defaultRoutingMode: 'auto',
     note: 'Paid-tier models and unconfigured providers are never silently substituted during automatic routing.',
   });

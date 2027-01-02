@@ -11,13 +11,38 @@ const createConvSchema = z.object({
   modelId: z.string().max(100).optional(),
 });
 
-const renameConvSchema = z.object({
-  title: z.string().min(1).max(160),
-});
+const updateConvSchema = z
+  .object({
+    title: z.string().trim().min(1).max(160).optional(),
+    pinned: z.boolean().optional(),
+  })
+  .refine((v) => v.title !== undefined || v.pinned !== undefined, {
+    message: 'Provide a title or pinned state to update.',
+  });
 
 const editMsgSchema = z.object({
   content: z.string().min(1).max(20_000),
 });
+
+function parseMetadata(raw: unknown): Record<string, unknown> {
+  if (typeof raw !== 'string' || !raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function makeMatchSnippet(content: string | null | undefined, query: string): string | null {
+  if (!content || !query) return null;
+  const flat = content.replace(/\s+/g, ' ').trim();
+  const idx = flat.toLowerCase().indexOf(query.toLowerCase());
+  if (idx === -1) return null;
+  const start = Math.max(0, idx - 32);
+  const end = Math.min(flat.length, idx + query.length + 52);
+  return `${start > 0 ? '…' : ''}${flat.slice(start, end)}${end < flat.length ? '…' : ''}`;
+}
 
 conversationRouter.get('/', (req, res) => {
   const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
@@ -29,7 +54,11 @@ conversationRouter.get('/', (req, res) => {
     const pattern = `%${escaped}%`;
     rows = db
       .prepare(
-        `SELECT c.*, (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS message_count
+        `SELECT c.*,
+           (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS message_count,
+           (SELECT m3.content FROM messages m3
+             WHERE m3.conversation_id = c.id AND m3.user_id = ? AND m3.content LIKE ? ESCAPE '\\'
+             ORDER BY m3.created_at DESC LIMIT 1) AS match_content
          FROM conversations c
          WHERE c.user_id = ? AND (
            c.title LIKE ? ESCAPE '\\' OR EXISTS (
@@ -39,7 +68,7 @@ conversationRouter.get('/', (req, res) => {
          ORDER BY c.updated_at DESC
          LIMIT 100`
       )
-      .all(req.user!.id, pattern, req.user!.id, pattern);
+      .all(req.user!.id, pattern, req.user!.id, pattern, req.user!.id, pattern);
   } else {
     rows = db
       .prepare(
@@ -52,16 +81,25 @@ conversationRouter.get('/', (req, res) => {
       .all(req.user!.id);
   }
 
-  res.json({
-    conversations: rows.map((r) => ({
+  const mapped = rows.map((r) => {
+    const meta = parseMetadata(r.metadata_json);
+    const matchSnippet = q ? makeMatchSnippet(r.match_content ? String(r.match_content) : null, q) : null;
+    return {
       id: String(r.id),
       title: String(r.title),
       modelId: r.model_id ? String(r.model_id) : null,
       messageCount: Number(r.message_count || 0),
+      pinned: Boolean(meta.pinned),
+      ...(matchSnippet ? { matchSnippet } : {}),
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at),
-    })),
+    };
   });
+
+  // Sort pinned conversations first while preserving updatedAt DESC ordering
+  mapped.sort((a, b) => Number(b.pinned) - Number(a.pinned));
+
+  res.json({ conversations: mapped });
 });
 
 conversationRouter.post('/', (req, res) => {
@@ -135,12 +173,14 @@ conversationRouter.get('/:id', (req, res) => {
     .prepare('SELECT * FROM messages WHERE conversation_id = ? AND user_id = ? ORDER BY created_at ASC, rowid ASC')
     .all(convId, req.user!.id);
 
+  const convMeta = parseMetadata(conv.metadata_json);
   res.json({
     conversation: {
       id: String(conv.id),
       title: String(conv.title),
       modelId: conv.model_id ? String(conv.model_id) : null,
       messageCount: msgs.length,
+      pinned: Boolean(convMeta.pinned),
       createdAt: String(conv.created_at),
       updatedAt: String(conv.updated_at),
     },
@@ -150,20 +190,33 @@ conversationRouter.get('/:id', (req, res) => {
 
 conversationRouter.patch('/:id', (req, res) => {
   const convId = String(req.params.id);
-  const parsed = renameConvSchema.safeParse(req.body);
+  const parsed = updateConvSchema.safeParse(req.body);
   if (!parsed.success) {
-    res.status(400).json({ error: 'Title must be between 1 and 160 characters.' });
+    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid conversation update.' });
     return;
   }
-  const now = new Date().toISOString();
-  const result = getDb()
-    .prepare('UPDATE conversations SET title = ?, updated_at = ? WHERE id = ? AND user_id = ?')
-    .run(parsed.data.title.trim(), now, convId, req.user!.id);
-  if (Number(result.changes) === 0) {
+  const db = getDb();
+  const existing = db
+    .prepare('SELECT id, title, metadata_json, updated_at FROM conversations WHERE id = ? AND user_id = ?')
+    .get(convId, req.user!.id);
+  if (!existing) {
     res.status(404).json({ error: 'Conversation not found.' });
     return;
   }
-  res.json({ ok: true, id: convId, title: parsed.data.title.trim(), updatedAt: now });
+  const meta = parseMetadata(existing.metadata_json);
+  const nextTitle = parsed.data.title !== undefined ? parsed.data.title.trim() : String(existing.title);
+  const nextPinned = parsed.data.pinned !== undefined ? parsed.data.pinned : Boolean(meta.pinned);
+  meta.pinned = nextPinned;
+  const nextUpdatedAt = parsed.data.title !== undefined ? new Date().toISOString() : String(existing.updated_at);
+
+  db.prepare('UPDATE conversations SET title = ?, metadata_json = ?, updated_at = ? WHERE id = ? AND user_id = ?').run(
+    nextTitle,
+    JSON.stringify(meta),
+    nextUpdatedAt,
+    convId,
+    req.user!.id
+  );
+  res.json({ ok: true, id: convId, title: nextTitle, pinned: nextPinned, updatedAt: nextUpdatedAt });
 });
 
 conversationRouter.delete('/:id', (req, res) => {
@@ -225,6 +278,109 @@ conversationRouter.patch('/:id/messages/:msgId', (req, res) => {
     return;
   }
   res.json({ ok: true });
+});
+
+const forkConvSchema = z.object({
+  upToMessageId: z.string().min(1).max(120).optional(),
+  title: z.string().min(1).max(160).optional(),
+});
+
+conversationRouter.post('/:id/fork', (req, res) => {
+  const sourceConvId = String(req.params.id);
+  const parsed = forkConvSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid fork request.' });
+    return;
+  }
+
+  const created = withTransaction((db) => {
+    const conv = db
+      .prepare('SELECT * FROM conversations WHERE id = ? AND user_id = ?')
+      .get(sourceConvId, req.user!.id);
+    if (!conv) return null;
+
+    let msgs: Array<Record<string, unknown>>;
+    if (parsed.data.upToMessageId) {
+      const target = db
+        .prepare('SELECT id, rowid, created_at FROM messages WHERE id = ? AND conversation_id = ? AND user_id = ?')
+        .get(parsed.data.upToMessageId, sourceConvId, req.user!.id);
+      if (!target) return null;
+      msgs = db
+        .prepare(
+          `SELECT * FROM messages
+           WHERE conversation_id = ? AND user_id = ?
+             AND (created_at < ? OR (created_at = ? AND rowid <= ?))
+           ORDER BY created_at ASC, rowid ASC`
+        )
+        .all(sourceConvId, req.user!.id, String(target.created_at), String(target.created_at), Number(target.rowid));
+    } else {
+      msgs = db
+        .prepare('SELECT * FROM messages WHERE conversation_id = ? AND user_id = ? ORDER BY created_at ASC, rowid ASC')
+        .all(sourceConvId, req.user!.id);
+    }
+
+    const newConvId = newId('cnv');
+    const now = new Date().toISOString();
+    const baseTitle = parsed.data.title?.trim() || `${String(conv.title).replace(/\s*\(branch\)$/i, '')} (branch)`;
+    const title = baseTitle.slice(0, 160);
+
+    db.prepare(
+      `INSERT INTO conversations (id, user_id, title, model_id, metadata_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      newConvId,
+      req.user!.id,
+      title,
+      conv.model_id ? String(conv.model_id) : null,
+      JSON.stringify({ forkedFrom: sourceConvId }),
+      now,
+      now
+    );
+
+    const insertMsg = db.prepare(
+      `INSERT INTO messages (
+         id, conversation_id, user_id, role, content, model_id, provider,
+         thought_summary, citations_json, tool_executions_json, attachments_json,
+         usage_json, status, error_message, latency_ms, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+
+    for (const m of msgs) {
+      insertMsg.run(
+        newId('msg'),
+        newConvId,
+        req.user!.id,
+        String(m.role),
+        String(m.content),
+        m.model_id ? String(m.model_id) : null,
+        m.provider ? String(m.provider) : null,
+        m.thought_summary ? String(m.thought_summary) : null,
+        m.citations_json ? String(m.citations_json) : '[]',
+        m.tool_executions_json ? String(m.tool_executions_json) : '[]',
+        m.attachments_json ? String(m.attachments_json) : '[]',
+        m.usage_json ? String(m.usage_json) : null,
+        String(m.status),
+        m.error_message ? String(m.error_message) : null,
+        typeof m.latency_ms === 'number' ? m.latency_ms : null,
+        String(m.created_at)
+      );
+    }
+
+    return {
+      id: newConvId,
+      title,
+      modelId: conv.model_id ? String(conv.model_id) : null,
+      messageCount: msgs.length,
+      createdAt: now,
+      updatedAt: now,
+    };
+  });
+
+  if (!created) {
+    res.status(404).json({ error: 'Conversation or message not found.' });
+    return;
+  }
+  res.status(201).json({ conversation: created });
 });
 
 conversationRouter.delete('/:id/messages/:msgId', (req, res) => {

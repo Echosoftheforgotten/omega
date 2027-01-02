@@ -1,4 +1,4 @@
-export type WorkspaceView = 'chat' | 'memory' | 'knowledge' | 'models' | 'benchmarks';
+export type WorkspaceView = 'chat' | 'research' | 'memory' | 'knowledge' | 'models' | 'benchmarks';
 
 export interface UserProfile {
   id: string;
@@ -14,8 +14,30 @@ export interface ConversationSummary {
   title: string;
   modelId: string | null;
   messageCount: number;
+  pinned?: boolean;
+  matchSnippet?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export type PromptCategory = 'general' | 'coding' | 'research' | 'writing' | 'analysis';
+
+export interface PromptTemplate {
+  id: string;
+  title: string;
+  category: PromptCategory;
+  content: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DockedPreviewArtifact {
+  id: string;
+  title: string;
+  code: string;
+  language: string;
+  kind: 'sandbox' | 'json' | 'markdown' | 'csv';
+  sandboxMode?: 'html' | 'svg' | 'css' | 'javascript';
 }
 
 export interface ToolExecution {
@@ -123,6 +145,58 @@ export interface ProviderHealth {
   lastLatencyMs: number | null;
 }
 
+export interface SearchProviderInfo {
+  id: string;
+  name: string;
+  kind: 'keyless';
+  configured: boolean;
+  scope: string;
+}
+
+export type ResearchSource =
+  | 'auto'
+  | 'web'
+  | 'news'
+  | 'papers'
+  | 'biomed'
+  | 'code'
+  | 'weather'
+  | 'finance'
+  | 'earthquakes'
+  | 'dictionary'
+  | 'books'
+  | 'space'
+  | 'geography'
+  | 'biology';
+
+export interface ResearchResultItem {
+  title: string;
+  url: string;
+  snippet: string;
+  source: string;
+  publishedAt?: string;
+  metadata?: Record<string, string | number | boolean | null>;
+}
+
+export interface ResearchProviderStatus {
+  provider: string;
+  status: 'ok' | 'empty' | 'error';
+  count: number;
+  note?: string;
+}
+
+export interface PublicResearchOutput {
+  query: string;
+  requestedSource: ResearchSource;
+  selectedSources: Exclude<ResearchSource, 'auto'>[];
+  retrievedAt: string;
+  cached: boolean;
+  untrustedSourceNotice: string;
+  limitationsNote?: string;
+  providers: ResearchProviderStatus[];
+  results: ResearchResultItem[];
+}
+
 export interface ToolMeta {
   id: string;
   name: string;
@@ -154,6 +228,11 @@ export interface DocumentItem {
   chunkCount: number;
   embeddingMethod: 'gemini-embedding-2' | 'lexical-tfidf';
   createdAt: string;
+  updatedAt?: string;
+  sourceUrl?: string | null;
+  sourceVersion?: string | null;
+  metadataRecovered?: boolean;
+  metadataStatus?: 'original' | 'recovered' | 'unavailable';
 }
 
 export interface DocumentChunk {
@@ -161,6 +240,8 @@ export interface DocumentChunk {
   chunkIndex: number;
   content: string;
   tokenEstimate: number;
+  sectionTitle?: string | null;
+  subsectionTitle?: string | null;
   createdAt: string;
 }
 
@@ -168,10 +249,95 @@ export interface RagResult {
   chunkId: string;
   documentId: string;
   documentTitle: string;
+  sourceUrl?: string | null;
+  sectionTitle?: string | null;
+  subsectionTitle?: string | null;
   chunkIndex: number;
   content: string;
   score: number;
   method: 'vector' | 'lexical' | 'hybrid';
+  matchedTerms?: string[];
+  scoreBreakdown?: {
+    bm25: number;
+    phrase: number;
+    expansion: number;
+    vector: number;
+    combined: number;
+  };
+}
+
+export interface RetrievalCoverageReport {
+  originalQuery: string;
+  normalizedQuery: string;
+  expandedTerms: string[];
+  status: 'FOUND' | 'RANKING_GAP' | 'ABSENT';
+  statusExplanation: string;
+  totalDocuments: number;
+  totalChunks: number;
+  chunksScanned: number;
+  completeScan: boolean;
+  exactHitCount: number;
+  expandedHitCount: number;
+  topKHits: number;
+  duplicateCandidatesRemoved: number;
+  matchingDocuments: Array<{
+    documentId: string;
+    documentTitle: string;
+    hitCount: number;
+    sampleChunkIndexes: number[];
+    sampleSections: string[];
+  }>;
+  searchTimestamp: string;
+}
+
+export interface DetailedRagSearchResponse {
+  originalQuery: string;
+  normalizedQuery: string;
+  expandedTerms: string[];
+  results: RagResult[];
+  totalMatched: number;
+  totalDocuments: number;
+  totalChunksScanned: number;
+  completeScan: boolean;
+  duplicateCandidatesRemoved: number;
+  offset: number;
+  topK: number;
+  hasMore: boolean;
+  searchTimestamp: string;
+  coverage?: RetrievalCoverageReport;
+}
+
+export interface RetrievalBenchmarkMetrics {
+  precisionAtK: number;
+  recallAtK: number;
+  mrr: number;
+  ndcgAtK: number;
+  duplicateRate: number;
+  relevantDocRate: number;
+  citationAccuracy: number;
+}
+
+export interface RetrievalBenchmarkReport {
+  suite: string;
+  mode: 'synthetic_fixture' | 'live_user_corpus';
+  k: number;
+  corpusDocuments: number;
+  corpusChunks: number;
+  baseline: RetrievalBenchmarkMetrics;
+  hybrid: RetrievalBenchmarkMetrics;
+  queryResults: Array<{
+    topic: string;
+    variant: 'exact' | 'alternative' | 'paraphrased' | 'multi_passage';
+    query: string;
+    baselineHits: number;
+    hybridHits: number;
+    expectedCount: number;
+    baselineTopRank: number | null;
+    hybridTopRank: number | null;
+    coverageStatus: 'FOUND' | 'RANKING_GAP' | 'ABSENT';
+  }>;
+  ranAt: string;
+  note: string;
 }
 
 export interface GenerationSettings {
@@ -185,6 +351,7 @@ export interface GenerationSettings {
   enableRag: boolean;
   enableMemory: boolean;
   enableSearchGrounding: boolean;
+  strictEvidenceMode?: boolean;
   enabledTools: string[];
 }
 

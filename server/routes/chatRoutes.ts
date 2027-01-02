@@ -28,6 +28,7 @@ const chatSchema = z.object({
   enableRag: z.boolean().optional(),
   enableMemory: z.boolean().optional(),
   enableSearchGrounding: z.boolean().optional(),
+  strictEvidenceMode: z.boolean().optional(),
   skipPersistUserMessage: z.boolean().optional(),
   params: z
     .object({

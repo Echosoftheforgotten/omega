@@ -1,4 +1,5 @@
 import { X } from 'lucide-react';
+import { EFFORT_LEVEL_OPTIONS } from '../utils/quickCommands';
 import type { GenerationSettings, ModelInfo, ThinkingLevel } from '../types';
 
 interface SettingsModalProps {
@@ -78,7 +79,7 @@ export function SettingsModal({
             {thinkingLevels.length > 0 && (
               <div className="space-y-1.5">
                 <label htmlFor="set-thinking" className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
-                  Reasoning depth
+                  Reasoning effort
                 </label>
                 <select
                   id="set-thinking"
@@ -86,12 +87,19 @@ export function SettingsModal({
                   onChange={(e) => onUpdateSettings({ thinkingLevel: e.target.value as ThinkingLevel })}
                   className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
                 >
-                  {thinkingLevels.map((lvl) => (
-                    <option key={lvl} value={lvl}>
-                      {lvl}
-                    </option>
-                  ))}
+                  {thinkingLevels.map((lvl) => {
+                    const meta = EFFORT_LEVEL_OPTIONS.find((o) => o.value === lvl);
+                    return (
+                      <option key={lvl} value={lvl}>
+                        {meta ? meta.label : lvl}
+                      </option>
+                    );
+                  })}
                 </select>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {EFFORT_LEVEL_OPTIONS.find((o) => o.value === settings.thinkingLevel)?.description ??
+                    'Controls how deeply the model thinks before answering.'}
+                </p>
               </div>
             )}
 
